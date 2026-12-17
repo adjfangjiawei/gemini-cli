@@ -698,15 +698,32 @@ export async function runNonInteractive(
           }
         }
 
-        // Automatic mid-stream 502 / transient drop recovery: preserve all LIVE-flushed
-        // files on disk, inline their exact contents so the model NEVER wastes a short
-        // read-back turn, and seamlessly resume from the exact unclosed file!
+        // Automatic mid-stream 502 / transient drop recovery across ALL phases
+        // (DeepThink Phase 1/2 planning AND Execution file streaming!):
+        // - In Execution: preserve all LIVE-flushed files on disk and inline them.
+        // - In DeepThink Phase 1/2: preserve already-streamed blueprint/critique text
+        //   and seamlessly continue verbatim without crashing the pipeline!
         if (
           invalidStreamError &&
-          inExecutionPhase &&
           streamDropRecoveries < MAX_STREAM_DROP_RECOVERIES
         ) {
           streamDropRecoveries++;
+          if (!inExecutionPhase) {
+            const partialPlan = turnReadableText.trim();
+            process.stderr.write(
+              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialPlan.length} streamed chars.\n`,
+            );
+            const resumePlanMsg = [
+              `[STREAM DROP RECOVERY ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES} — DEEP-THINK PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases}]`,
+              `A transient upstream network/502 error interrupted your previous stream mid-blueprint.`,
+              partialPlan.length > 0
+                ? `The portion of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} Markdown blueprint already emitted before the drop is preserved verbatim below:\n\n<<<ALREADY_EMITTED_BLUEPRINT>>>\n${partialPlan}\n<<<END_ALREADY_EMITTED_BLUEPRINT>>>\n\nDo NOT repeat the text above. Immediately continue verbatim from the exact cutoff point and complete the remainder of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint (still do NOT write code files yet; you MUST output the remaining blueprint as visible Markdown text).`
+                : `No visible blueprint text arrived before the drop. Immediately emit your COMPLETE Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text RIGHT NOW (still do NOT write code files yet).`,
+            ].join('\n');
+            invalidStreamError = undefined;
+            currentMessages = [{ role: 'user', parts: [{ text: resumePlanMsg }] }];
+            continue;
+          }
           const alreadyDone = Array.from(new Set(flushedAcrossRecoveries));
           process.stderr.write(
             `[StreamingFileMaterializer:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop (${invalidStreamError}); ${alreadyDone.length} file(s) already safely on disk.\n`,

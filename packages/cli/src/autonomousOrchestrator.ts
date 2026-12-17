@@ -969,14 +969,15 @@ export async function runAutonomousPipeline(
         '     * The top-level final executable/application entry point is assembled ONLY in the final top Milestone once every lower layer is 100% finalized.',
         '3. Complete Formal Invariants (`I1..Ik`) and Forbidden Anti-Patterns (`P1..Pm`), each mathematically falsifiable.',
         '4. External Formal Verification Requirements (Positive Proof Gates `V1..Vq` + Mandatory Negative Counterexample/Mutation Proofs `N1..Nr`).',
-        '5. Concrete Strict Bottom-Up Milestone Schedule wrapped strictly as:',
+        '5. Concrete Strict Bottom-Up Single-Concern Milestone Schedule wrapped strictly as:',
         '   <<<MILESTONE: M1 | Short Title>>>',
-        '   - Exact permanent files/modules to implement in this bottom-up layer (keep each milestone focused on ONE cohesive subsystem or sub-layer of ~4–10 files so EVERY file gets full production depth instead of being compressed!).',
-        '   - Exact public interfaces, data structures, and behavioral contracts.',
-        '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every domain-relevant boundary condition, failure/error path, resource/capacity limit, concurrency/state hazard, and degenerate input that MUST be rigorously handled in code.',
+        '   - Exact permanent files to implement for THIS single-concern cohesive component (strictly 1–4 tightly coupled files, e.g. ONE component interface + implementation + its permanent build registration — NEVER bundle multiple unrelated components/utilities into a single milestone!).',
+        '   - Exact public interfaces, internal data/state contracts, and behavioral invariants.',
+        '   - **Production Capability Inventory (`C1..Cm`)**: enumerate EVERY real operational mechanism, lifecycle/reclamation/eviction policy, concurrency/isolation behavior, hot/cold path separation, observability/diagnostic hook, and failure/recovery mode that distinguishes a true battle-tested production component from a shallow textbook demo.',
+        '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every domain-relevant boundary condition, malformed input, overflow/limit, resource exhaustion, partial failure, concurrency/state hazard, and degenerate case that MUST be rigorously handled in code.',
         '   - Exact module/target build verification command (using the probed local toolchain environment).',
         '   <<<END_MILESTONE>>>',
-        '   **ADAPTIVE GRANULARITY RULE (ANTI-LAZINESS / ANTI-SHALLOW-COMPRESSION):** NEVER cram multiple complex subsystems (18–25+ files) into one milestone—that forces shallow textbook sketches and truncated outputs! For small tasks emit 1 milestone; for medium projects emit 4–8; for large multi-subsystem projects emit **12–24 strict bottom-up milestones** (1 cohesive subsystem or sub-module per milestone, ~4–10 files each) so EVERY single module achieves real industrial depth and exhaustive edge-case completeness with ZERO stubs/TODOs/demo shortcuts.',
+        '   **SINGLE-CONCERN FINE-GRAINED GRANULARITY RULE (ANTI-DEMO / ANTI-COMPRESSION):** NEVER cram multiple distinct components or utilities (e.g., 6–18+ files spanning multiple responsibilities) into one milestone—doing so forces the implementer to compress every file into a shallow textbook sketch! Instead, dedicate ONE milestone to ONE cohesive component (1–4 tightly coupled files). For small tasks emit 1–2 milestones; for medium projects emit 6–15; for large multi-subsystem systems emit as many strict bottom-up single-concern milestones as there are distinct components (e.g., 25–60+ focused component milestones) so EVERY single component gets its own dedicated exhaustive file-level planning, anti-demo critique, and uncompressed full-depth implementation cycle.',
         '6. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
       ].join('\n');
 
@@ -1035,7 +1036,7 @@ export async function runAutonomousPipeline(
     // ── STAGE 2: Autonomous Multi-Milestone Author AI (PHYSICAL NO-TESTS GUARD) ──
     process.env['GEMINI_AUTHOR_NO_TESTS'] = '1';
     if (!process.env['GEMINI_DEEP_THINK_PHASES']) {
-      process.env['GEMINI_DEEP_THINK_PHASES'] = '1';
+      process.env['GEMINI_DEEP_THINK_PHASES'] = '2';
     }
 
     let authorSessionInitialized = false;
@@ -1066,7 +1067,7 @@ export async function runAutonomousPipeline(
       `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets from the bottom up. NEVER write a throwaway demo entry point or temporary simplified build file just to iterate later—each layer builds its own real permanent target cleanly and NEVER rewrites finished lower layers!`,
       `2. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (each completed file is flushed to disk LIVE during streaming with zero timeout loss!), then run your module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
       `3. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
-      `4. **HIGH LOGIC DENSITY & ZERO LAZINESS (NO SHALLOW SKETCHES, NO BOILERPLATE PADDING)**: Every file MUST be high-information-density, production-hardened engineering code. Eliminate repetitive boilerplate (sprawling copy-pasted dispatch ladders, redundant trivial wrappers, mechanical padding) using compact idiomatic abstractions so the overwhelming majority of every implementation file is real domain/algorithmic logic, invariant enforcement, and thorough edge-case handling. Implement EVERY algorithm and protocol at full production depth and explicitly satisfy EVERY boundary condition in this milestone's \`E1..Ek\` checklist—never cut corners, simplify away hard cases, or ship happy-path textbook approximations.`,
+      `4. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification and ZERO low-density boilerplate padding.`,
       `5. **REAL BUILD GATE**: Build/verify this layer's real target(s) with the local toolchain and resolve all errors before finishing this milestone.`,
     ].join('\n');
 
@@ -1151,9 +1152,9 @@ export async function runAutonomousPipeline(
 
         if (currentFiles.length === 0) {
           reasons.push('Workspace has 0 source files.');
-        } else if (idx === 0 && currentFiles.length <= filesBeforeSet.size + 1) {
+        } else if (idx === 0 && currentFiles.length === filesBeforeSet.size) {
           reasons.push(
-            `Only ${currentFiles.length - filesBeforeSet.size} new file(s) created in M1 (expected complete bottom-up layer).`,
+            `0 new source files were created in M1 (expected complete component files).`,
           );
         }
 
@@ -1263,10 +1264,13 @@ export async function runAutonomousPipeline(
         );
 
         const stage3System = [
-          'You are Stage-3 Clean-Room Adversarial Code Reviewer.',
+          'You are Stage-3 Clean-Room Adversarial Principal Reviewer.',
           'ALL prior author chat history has been stripped. You see ONLY User Requirements, Stage-1 Formal Spec, BEFORE Compressed Logic IR, and AFTER Compressed Logic IR.',
-          'Adversarially audit EVERY subsystem for: (1) missing requirements or broken invariants (I1..Ik), (2) stubs/TODOs/placeholders, (3) **shallow happy-path "textbook sketch" simplifications, lazy shortcuts, or low-density boilerplate padding** that evade real engineering complexity, and (4) **unhandled boundary conditions, failure modes, resource/concurrency hazards, or edge cases (`E1..Ek`)** inherent to the specification.',
-          'Any lazy shortcut, shallow implementation, or missing boundary guard is a MANDATORY defect requiring FAIL.',
+          '**GATE #1 — ANTI-DEMO ARCHITECTURAL DEPTH & PRODUCTION COMPLETENESS (EVALUATE FIRST, BEFORE HUNTING SMALL BUGS!):**',
+          'Before checking localized defects, judge whether EVERY component and file is a genuine, full-depth production implementation rather than a compressed "demo / toy textbook / homework sketch" wrapper. Treat ANY component that omits real lifecycle/reclamation/eviction/recovery paths, substitutes naive coarse shortcuts for real scalable/concurrent mechanics, collapses distinct architectural concerns into a thin pass-through stub, or fails to realize the full production capability inventory (`C1..Cm`) as an INSTANT `REVIEW_VERDICT: FAIL` — EVEN IF IT COMPILES CLEANLY!',
+          '**GATE #2 — CORRECTNESS, INVARIANTS & EDGE CASES:**',
+          'After Gate #1, adversarially audit EVERY subsystem for: (1) missing requirements or broken invariants (`I1..Ik`), (2) stubs/TODOs/placeholders, (3) low-density boilerplate padding, and (4) unhandled boundary conditions, failure modes, resource/concurrency hazards, or edge cases (`E1..Ek`).',
+          'Any demo-grade oversimplification, lazy shortcut, or missing boundary guard is a MANDATORY defect requiring FAIL.',
           'End with an explicit final line: `REVIEW_VERDICT: PASS` or `REVIEW_VERDICT: FAIL`.',
         ].join('\n');
 

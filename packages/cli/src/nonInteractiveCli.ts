@@ -43,6 +43,8 @@ import {
 } from '@google/gemini-cli-core';
 
 import type { Content, Part } from '@google/genai';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import readline from 'node:readline';
 import stripAnsi from 'strip-ansi';
 
@@ -368,7 +370,7 @@ export async function runNonInteractive(
         query = [
           ...query,
           {
-            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — THINK COMPLETELY BEFORE WRITING ANY CODE]\nDo NOT write, edit, or delete any files in this phase.\n${phase1ReadRule}\nCover: (1) EVERY permanent file to create/modify in strict bottom-up dependency order (ZERO demo stubs, ZERO throwaway entry points/build scripts), (2) exact data/interface schemas, compact data-driven design (ZERO low-density boilerplate padding), and module dependency DAG, (3) a mandatory **Adversarial Edge-Case & Failure-Mode Matrix** enumerating EVERY boundary condition, error/failure path, resource-lifecycle invariant, concurrency/state hazard, and degenerate input inherent to the task that MUST be handled at full production depth, and (4) the exact module/target build verification command. Then stop without calling write tools so execution runs cleanly in the next phase with full KV cache reuse.`,
+            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — DEDICATED EXHAUSTIVE PER-FILE ENGINEERING BLUEPRINT (NO CODE YET)]\nDo NOT write, edit, or delete any files in this phase.\n${phase1ReadRule}\nBefore writing a single line of code, produce an EXHAUSTIVE, FILE-BY-FILE ENGINEERING DETAIL PLAN for EVERY SINGLE FILE in this unit:\n1. **Module Interfaces & Dependency DAG:** Exact permanent files to create/modify in strict bottom-up order (ZERO demo stubs, ZERO throwaway entry points/build scripts) and their exact contracts with existing layers.\n2. **Dedicated Per-File Deep Detail Plan (REQUIRED FOR EVERY INDIVIDUAL FILE):** For EACH file, explicitly specify:\n   - **Complete Production Capability Inventory:** Every real operational mode, configuration/policy knob, and lifecycle transition expected of a battle-tested production component (strictly forbid thin textbook wrappers or happy-path sketches).\n   - **Internal Data Structures & State Machines:** Exact representations, ownership/lifetime rules, growth/shrinking/reclamation/eviction policies, and hot-path vs. cold-path separation.\n   - **Concurrency, Isolation & Contention Strategy:** Exact synchronization, ordering, and isolation mechanisms (never defaulting to naive coarse global locking where real production components isolate hot paths).\n   - **Observability, Invariants & Diagnostics:** Counters, statistics, self-checks, and state validation hooks.\n   - **Adversarial Failure-Mode & Boundary Matrix:** EVERY boundary condition, malformed/degenerate input, arithmetic/capacity limit, partial failure, resource exhaustion/backpressure, interruption/retry, cleanup/teardown, and recovery hazard that MUST be handled at full production depth inside this file.\n3. **Real Build Verification Command:** Exact command to build/verify this component's permanent target.\nThen stop without calling write tools so Phase 2 / Execution continues cleanly on the exact same KV-cached prefix.`,
           },
         ];
       }
@@ -607,7 +609,8 @@ export async function runNonInteractive(
         }
 
         // Automatic mid-stream 502 / transient drop recovery: preserve all LIVE-flushed
-        // files on disk and seamlessly resume from the exact unclosed file!
+        // files on disk, inline their exact contents so the model NEVER wastes a short
+        // read-back turn, and seamlessly resume from the exact unclosed file!
         if (
           invalidStreamError &&
           inExecutionPhase &&
@@ -618,16 +621,37 @@ export async function runNonInteractive(
           process.stderr.write(
             `[StreamingFileMaterializer:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop (${invalidStreamError}); ${alreadyDone.length} file(s) already safely on disk.\n`,
           );
+          const inlinedParts: string[] = [];
+          let inlinedBytes = 0;
+          const MAX_INLINE_BYTES = 240_000;
+          for (const rel of alreadyDone) {
+            try {
+              const abs = path.join(config.getTargetDir(), rel);
+              const content = await fs.readFile(abs, 'utf8');
+              const bytes = Buffer.byteLength(content, 'utf8');
+              if (inlinedBytes + bytes <= MAX_INLINE_BYTES) {
+                inlinedParts.push(
+                  `<<<ALREADY_FLUSHED_FILE: ${rel} >>>\n${content}\n<<<END_ALREADY_FLUSHED_FILE: ${rel} >>>`,
+                );
+                inlinedBytes += bytes;
+              }
+            } catch {
+              // ignore unreadable
+            }
+          }
           const resumeMsg = [
             `[STREAM DROP RECOVERY ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}]`,
             `A transient upstream network/502 error interrupted your previous stream.`,
             alreadyDone.length > 0
-              ? `These completed files are ALREADY safely flushed on disk (DO NOT re-emit them): ${alreadyDone.join(', ')}`
+              ? `These completed files are ALREADY safely flushed on disk (DO NOT re-emit them and DO NOT waste a turn calling read tools on them—their exact verbatim contents are inlined below for immediate symbol continuity): ${alreadyDone.join(', ')}`
               : `No files were completed before the drop.`,
+            inlinedParts.length > 0 ? `\n${inlinedParts.join('\n\n')}\n` : '',
             streamMat.hasUnclosedBlock
-              ? `Your stream was cut off mid-file inside \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\`. Emit the COMPLETE \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\` block and all remaining files for this milestone right now, then run the real build verification command via \`batch_ops({ commands: [...] })\`.`
-              : `Continue emitting all remaining files for this milestone via \`<<<WRITE_FILE: ... >>>\` blocks, then run the real build verification command via \`batch_ops({ commands: [...] })\`.`,
-          ].join('\n');
+              ? `Your stream was cut off mid-file inside \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\`. Immediately emit the COMPLETE \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\` block and all remaining files for this unit RIGHT NOW (zero exploratory tool calls!), then run the real build verification command via \`batch_ops({ commands: [...] })\`.`
+              : `Immediately continue emitting all remaining files for this unit via \`<<<WRITE_FILE: ... >>>\` blocks RIGHT NOW (zero exploratory tool calls!), then run the real build verification command via \`batch_ops({ commands: [...] })\`.`,
+          ]
+            .filter(Boolean)
+            .join('\n');
           invalidStreamError = undefined;
           currentMessages = [{ role: 'user', parts: [{ text: resumeMsg }] }];
           continue;
@@ -806,7 +830,7 @@ export async function runNonInteractive(
                 role: 'user',
                 parts: [
                   {
-                    text: `[DEEP-THINK CONTINUATION PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases} — ADVERSARIAL SELF-CRITIQUE]\nStill do NOT write files yet. Critically attack your blueprint above against every requirement, contract, invariant, edge case, downstream dependency, and failure mode. Identify and resolve every subtle flaw, shortcut, or ambiguity, and output the finalized delta/locked blueprint.`,
+                    text: `[DEEP-THINK CONTINUATION PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases} — ADVERSARIAL ANTI-DEMO CRITIQUE & PER-FILE BLUEPRINT EXPANSION]\nStill do NOT write files yet. Assume a ruthless principal systems engineer just REJECTED your Phase-1 blueprint as **"still too close to a shallow textbook demo / minimal homework sketch."**\nGo through **EVERY SINGLE PLANNED FILE** one by one and ruthlessly expose:\n1. Where did you oversimplify a real production mechanism into a naive happy-path or toy wrapper?\n2. Which real-world lifecycle, reclamation, caching/fast-path, growth/backpressure, concurrency/isolation, crash/error recovery, observability, or degenerate-input paths did you omit or hand-wave?\n3. Where did you lazily collapse distinct responsibilities or skip hard operational modes instead of engineering them completely?\nNow EXPAND and LOCK the upgraded, production-complete **Per-File Detail Blueprint** incorporating EVERY missing mechanism, data structure, state transition, invariant, and boundary guard—with ZERO demo shortcuts remaining—so Execution can implement it verbatim.`,
                   },
                 ],
               },
@@ -825,7 +849,7 @@ export async function runNonInteractive(
                 role: 'user',
                 parts: [
                   {
-                    text: `[EXECUTION PHASE — BLUEPRINT LOCKED]\nYour engineering blueprint above is approved and locked. Do NOT waste time re-deriving the design from scratch—execute it completely right now:\n1. **ZERO-STALL STREAMING FILE EMISSION (MANDATORY FOR MULTI-FILE / LARGE CODE):** NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (Gemini buffers giant functionCall JSON silently and hits ~500s gateway timeouts!). Instead, stream EVERY file directly in plain text using exact fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim file content (ZERO stubs/TODOs)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\nOur CLI materializes every \`<<<WRITE_FILE>>>\` block to disk automatically BEFORE executing any tool calls in the same turn! After streaming the files (or in the next turn), run ALL real build and verification commands via \`batch_ops({ commands: [...] })\`.\n2. **STRICT ANTI-SHORT-CALL FIXING:** If real build or verification outputs reveal ANY errors or violations, NEVER debug them 1 small command per turn! Batch ALL diagnostic reads, ALL fixes (via \`<<<WRITE_FILE>>>\`), and ALL re-verification commands into **ONE single consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
+                    text: `[EXECUTION PHASE — EXPANDED PER-FILE BLUEPRINT LOCKED (ZERO COMPRESSION)]\nYour expanded per-file production blueprint above is approved and locked. Implement **100% of EVERY planned mechanism, data structure, fast/slow path, lifecycle/reclamation policy, concurrency protocol, diagnostic hook, and boundary guard** across EVERY file—STRICTLY FORBIDDEN from silently simplifying, summarizing away, or compressing the locked design back into a minimal demo while coding!\n1. **ZERO-STALL STREAMING FILE EMISSION (MANDATORY FOR MULTI-FILE / LARGE CODE):** NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (Gemini buffers giant functionCall JSON silently and hits ~500s gateway timeouts!). Instead, stream EVERY complete file directly in plain text using exact fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim file content implementing 100% of the expanded locked blueprint (ZERO stubs/TODOs, ZERO silent simplification)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\nOur CLI materializes every \`<<<WRITE_FILE>>>\` block to disk automatically BEFORE executing any tool calls in the same turn! After streaming the files (or in the next turn), run ALL real build and verification commands via \`batch_ops({ commands: [...] })\`.\n2. **STRICT ANTI-SHORT-CALL FIXING:** If real build or verification outputs reveal ANY errors or violations, NEVER debug them 1 small command per turn! Batch ALL diagnostic reads, ALL fixes (via \`<<<WRITE_FILE>>>\`), and ALL re-verification commands into **ONE single consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
                   },
                 ],
               },

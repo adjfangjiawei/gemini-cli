@@ -55,13 +55,16 @@ import dns from 'node:dns';
 import * as path from 'node:path';
 import { Agent as UndiciAgent, setGlobalDispatcher } from 'undici';
 
-// Disable Node.js built-in undici headersTimeout & bodyTimeout completely (0 = infinite)
-// so massive 500K+ token prefills and multi-hour deep-thinking SSE streams are NEVER killed locally.
+// Allow INFINITE total stream duration (hours!) while still detecting silently half-open
+// dead TCP sockets via per-chunk idle bodyTimeout (default 5 min of ZERO bytes between chunks;
+// resets on every SSE byte so active 30+ min thinking/streaming NEVER times out!).
 try {
+  const headersTimeoutMs = Number(process.env['GEMINI_HEADERS_TIMEOUT_MS'] ?? '1800000');
+  const bodyIdleTimeoutMs = Number(process.env['GEMINI_BODY_IDLE_TIMEOUT_MS'] ?? '300000');
   setGlobalDispatcher(
     new UndiciAgent({
-      headersTimeout: 0,
-      bodyTimeout: 0,
+      headersTimeout: Number.isFinite(headersTimeoutMs) && headersTimeoutMs >= 0 ? headersTimeoutMs : 1_800_000,
+      bodyTimeout: Number.isFinite(bodyIdleTimeoutMs) && bodyIdleTimeoutMs >= 0 ? bodyIdleTimeoutMs : 300_000,
       connectTimeout: 60_000,
     }),
   );

@@ -399,7 +399,7 @@ async function cleanRoomStreamCall(opts: {
       const isTransientStreamDrop =
         text.length > 0 ||
         thought.length > 0 ||
-        /incomplete json|terminated|econnreset|etimedout|epipe|socket|premature close|fetch failed|network|429|500|502|503|504|520|522|524|unavailable|deadline|internal/i.test(
+        /incomplete json|terminated|body timeout|headers timeout|und_err_body_timeout|und_err_headers_timeout|econnreset|etimedout|epipe|socket|premature close|fetch failed|network|429|500|502|503|504|520|522|524|unavailable|deadline|internal/i.test(
           errMsg,
         );
       if (attempt < maxCont && isTransientStreamDrop) {
@@ -1814,13 +1814,16 @@ export async function runAutonomousPipeline(
             ];
           }
           const headerLines = lines.slice(0, compIdx[0]);
+          const totalParts = Math.ceil(compIdx.length / maxCompsPerTurn);
+          const balancedSize = Math.ceil(compIdx.length / totalParts);
           const slices: Array<{ label: string; count: number; text: string }> = [];
-          for (let start = 0; start < compIdx.length; start += maxCompsPerTurn) {
-            const end = Math.min(compIdx.length, start + maxCompsPerTurn);
+          for (let partIdx = 0; partIdx < totalParts; partIdx++) {
+            const start = partIdx * balancedSize;
+            const end = Math.min(compIdx.length, start + balancedSize);
+            if (start >= compIdx.length) break;
             const fromLine = compIdx[start];
             const toLine = end < compIdx.length ? compIdx[end] : lines.length;
-            const partNum = Math.floor(start / maxCompsPerTurn) + 1;
-            const totalParts = Math.ceil(compIdx.length / maxCompsPerTurn);
+            const partNum = partIdx + 1;
             const sliceBody = [...headerLines, ...lines.slice(fromLine, toLine)].join('\n');
             slices.push({
               label: `${sub.id}-part${partNum}of${totalParts}`,
@@ -1881,10 +1884,26 @@ export async function runAutonomousPipeline(
                 turnGroups.length === 1
                   ? batchStageName
                   : `${batchStageName}-p${tIdx + 1}`;
+              const turnFilePath = path.join(state.outDir, `${turnStageName}.md`);
               const turnReadable =
                 turnGroups.length === 1
                   ? batchReadable
                   : path.join(readableDir, `00-${turnStageName}.md`);
+
+              // Resume-friendly sub-turn checkpoint: skip sub-turn if already completed cleanly on disk
+              if (fsSync.existsSync(turnFilePath)) {
+                const existingTurnText = await fs.readFile(turnFilePath, 'utf8');
+                const existingParsed = parseMilestones(existingTurnText);
+                if (existingParsed.length >= tg.count) {
+                  steer.emit(
+                    'info',
+                    `[AutoPipeline:${turnStageName}] Restored completed sub-turn from disk (${existingParsed.length} milestones).`,
+                  );
+                  turnOutputs.push(existingTurnText);
+                  batchStartMilestoneIdx += existingParsed.length;
+                  continue;
+                }
+              }
 
               // Reset append-only session ONLY if approaching 550K tokens (keeps 85%-95% cache hit across all turns!)
               if (stage1bTurns.length > 0 && stage1bLastPromptTokens >= 550_000) {

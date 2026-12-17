@@ -1054,7 +1054,7 @@ export async function runAutonomousPipeline(
         ms.body,
         ``,
         `## MANDATORY AUTHOR EXECUTION RULES`,
-        `1. **ZERO SHORT CALLS**: Emit MASSIVE parallel \`write_file\` / \`batch_ops({ writes: [...], commands: [...] })\` turns writing complete, full-length production code (ZERO stubs, ZERO TODOs).`,
+        `1. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (the CLI writes them to disk automatically in real time with ZERO timeout stall, even for 80K+ token outputs!), then run your build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
         `2. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
         `3. **REAL BUILD GATE**: Compile the project with the real local compiler and resolve all errors before finishing this milestone.`,
       ].join('\n');

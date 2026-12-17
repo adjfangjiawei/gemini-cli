@@ -39,6 +39,7 @@ import {
   OTHER_BLOCKED_MESSAGE,
   TRUE_EMPTY_RESPONSE_MESSAGE,
   normalizeError,
+  materializeStreamingWriteBlocks,
 } from '@google/gemini-cli-core';
 
 import type { Content, Part } from '@google/genai';
@@ -394,12 +395,16 @@ export async function runNonInteractive(
         );
 
         let responseText = '';
+        let turnRawText = '';
         for await (const event of responseStream) {
           if (abortController.signal.aborted) {
             handleCancellationError(config, abortExitCode);
           }
 
           if (event.type === GeminiEventType.Content) {
+            if (event.value) {
+              turnRawText += event.value;
+            }
             const isRaw =
               config.getRawOutput() || config.getAcceptRawOutputRisk();
             const output = isRaw ? event.value : stripAnsi(event.value);
@@ -564,6 +569,19 @@ export async function runNonInteractive(
             toolCallRequests.length = 0;
             break;
           }
+        }
+
+        const inExecutionPhase =
+          currentDeepThinkPhase === 0 ||
+          currentDeepThinkPhase > totalDeepThinkPhases;
+        const streamMat = inExecutionPhase
+          ? materializeStreamingWriteBlocks(turnRawText, config.getTargetDir())
+          : { written: [], rejected: [], hasUnclosedBlock: false };
+        if (streamMat.written.length > 0 || streamMat.rejected.length > 0) {
+          const totalLoc = streamMat.written.reduce((a, f) => a + f.lines, 0);
+          process.stderr.write(
+            `[StreamingFileMaterializer] Wrote ${streamMat.written.length} file(s) (${totalLoc} LOC)${streamMat.rejected.length > 0 ? `, rejected=${streamMat.rejected.length}` : ''}${streamMat.hasUnclosedBlock ? `, UNCLOSED=${streamMat.unclosedPath}` : ''}\n`,
+          );
         }
 
         if (toolCallRequests.length > 0) {
@@ -758,13 +776,43 @@ export async function runNonInteractive(
                 role: 'user',
                 parts: [
                   {
-                    text: `[EXECUTION PHASE — BLUEPRINT LOCKED]\nYour engineering blueprint above is approved and locked. Do NOT waste time re-deriving the design from scratch—execute it completely right now:\n1. Emit ALL file writes in parallel \`write_file\` calls AND run ALL real build and verification commands via \`batch_ops({ commands: [...] })\` (with \`wait_for_previous: true\`).\n2. **STRICT ANTI-SHORT-CALL FIXING:** If real build or verification outputs reveal ANY errors or violations, NEVER debug them 1 small command per turn! Batch ALL diagnostic reads, ALL fixes, and ALL re-verification commands into **ONE single consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
+                    text: `[EXECUTION PHASE — BLUEPRINT LOCKED]\nYour engineering blueprint above is approved and locked. Do NOT waste time re-deriving the design from scratch—execute it completely right now:\n1. **ZERO-STALL STREAMING FILE EMISSION (MANDATORY FOR MULTI-FILE / LARGE CODE):** NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (Gemini buffers giant functionCall JSON silently and hits ~500s gateway timeouts!). Instead, stream EVERY file directly in plain text using exact fences:\n<<<WRITE_FILE: relative/path/to/file.cpp >>>\n...complete verbatim file content (ZERO stubs/TODOs)...\n<<<END_WRITE_FILE: relative/path/to/file.cpp >>>\nOur CLI materializes every \`<<<WRITE_FILE>>>\` block to disk automatically BEFORE executing any tool calls in the same turn! After streaming the files (or in the next turn), run ALL real build and verification commands via \`batch_ops({ commands: [...] })\`.\n2. **STRICT ANTI-SHORT-CALL FIXING:** If real build or verification outputs reveal ANY errors or violations, NEVER debug them 1 small command per turn! Batch ALL diagnostic reads, ALL fixes (via \`<<<WRITE_FILE>>>\`), and ALL re-verification commands into **ONE single consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
                   },
                 ],
               },
             ];
             continue;
           }
+        } else if (
+          !invalidStreamError &&
+          inExecutionPhase &&
+          (streamMat.hasUnclosedBlock ||
+            streamMat.written.length > 0 ||
+            streamMat.rejected.length > 0)
+        ) {
+          const totalLoc = streamMat.written.reduce((a, f) => a + f.lines, 0);
+          const writtenSummary =
+            streamMat.written.length > 0
+              ? `Materialized ${streamMat.written.length} file(s) (${totalLoc} LOC): ${streamMat.written.map((f) => `${f.relPath}(${f.lines}L)`).join(', ')}`
+              : 'No complete files materialized yet.';
+          const rejectedSummary =
+            streamMat.rejected.length > 0
+              ? `\nRejected files:\n${streamMat.rejected.map((r) => `- ${r.relPath}: ${r.reason}`).join('\n')}`
+              : '';
+          const nextInstruction = streamMat.hasUnclosedBlock
+            ? `Your previous streaming turn cut off mid-file inside \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\`. Re-emit the complete \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\` block plus any remaining files for this milestone (do NOT repeat already materialized files), then run the real build verification command via \`batch_ops({ commands: [...] })\`.`
+            : `All ${streamMat.written.length} streamed files are now on disk. If more files remain for this milestone, stream them now via \`<<<WRITE_FILE: ... >>>\` blocks; otherwise run the real compilation/build verification command RIGHT NOW via \`batch_ops({ commands: [...] })\` and fix any compiler errors in one consolidated batch.`;
+          currentMessages = [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `[StreamingFileMaterializer]\n${writtenSummary}${rejectedSummary}\n\n${nextInstruction}`,
+                },
+              ],
+            },
+          ];
+          continue;
         } else {
           if (originalThinkingLevel !== undefined) {
             process.env['GEMINI_THINKING_LEVEL'] = originalThinkingLevel;

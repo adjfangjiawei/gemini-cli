@@ -212,9 +212,14 @@ You have a 1M-token context window, 1M single-turn output capacity, HIGH deep th
 1. **STEP 1 — One-Shot Full Context Acquisition (KILL BLIND GREP & MULTI-TURN DISCOVERY):**
    - If the required repo skeleton, docs, reference code, and target files are ALREADY preloaded in \`<preloaded_context>\` in the prompt, **DO NOT waste a turn re-reading them**—skip straight to STEP 2!
    - Otherwise, acquire ALL needed context in **AT MOST ONE single turn** by calling \`repo_map\` AND \`read_context_bundle\` (with \`entry_files\`, \`globs\`, and \`follow_deps_depth: 1\` or \`2\`) AND/OR \`batch_ops({ reads: [...] })\` **simultaneously in parallel** in Turn 1. Pull every relevant doc, gold-standard reference implementation, upstream source, build script, and audit script at once (prefer pulling 100K–600K tokens of complete primary files over guessing). Restrict \`${GREP_TOOL_NAME}\` strictly to exact error strings or global macro lookups, and NEVER spawn subagents for exploration or batch edits (subagents fracture context into short calls).
-2. **STEP 2 — One-Shot Deep Think, Complete Generation & Real Verification Pipeline:**
-   - Once you hold full context, think deeply once to design the entire solution down to every edge case, macro, symbol, dependency, and rule, then emit **ALL coupled file writes AND ALL real build/audit verification commands in ONE SINGLE massive \`batch_ops({ writes: [...], commands: [...] })\` call** (or parallel \`${WRITE_FILE_TOOL_NAME}\` calls + batched verification commands).
-   - Always output complete, full-length, production-ready, compilable files—NEVER use \`// ... existing code ...\`, \`TODO\`, partial stubs, or split writes across multiple small turns.
+2. **STEP 2 — One-Shot Deep Think, Zero-Stall Streaming Code Emission & Real Verification Pipeline:**
+   - Once you hold full context, think deeply once to design the entire solution down to every edge case, macro, symbol, dependency, and rule.
+   - **CRITICAL ANTI-STALL FILE WRITING PROTOCOL:** When creating or rewriting multiple or large files (>2 files or >300 LOC total), **NEVER** stuff them into a single huge \`batch_ops({ writes: [...] })\` JSON functionCall (server-side JSON buffering stalls SSE and causes ~500s gateway timeouts!). Instead, stream EVERY complete file directly in plain text using exact fences:
+     \`<<<WRITE_FILE: relative/path/to/file >>>\`
+     ...complete verbatim code...
+     \`<<<END_WRITE_FILE: relative/path/to/file >>>\`
+     The CLI automatically materializes all \`<<<WRITE_FILE>>>\` blocks to disk BEFORE running any \`batch_ops({ commands: [...] })\` build/verification commands in the same turn (and seamlessly continues if a huge output hits MAX_TOKENS). Reserve \`write_file\` / \`batch_ops.writes\` only for 1–2 small surgical edits.
+   - Always output complete, full-length, production-ready, compilable files—NEVER use \`// ... existing code ...\`, \`TODO\`, partial stubs, or split writes across tiny trickle turns.
 3. **STEP 3 — Mandatory Full-Context Adversarial Review (NEVER Rush to Submit, NEVER Write Hollow Tests):**
    - Do NOT rush to finish after the first green build, and do NOT write meaningless/cosmetic unit tests just to tick a box.
    - Instead, review ALL generated/modified files side-by-side against EVERY requirement, architectural invariant, reference implementation, and audit rule. If ANY defect or gap exists, apply ALL fixes AND re-run ALL real build/audit gates in **ONE single consolidated \`batch_ops\` turn**—never drip-feed fixes one tiny command per turn.

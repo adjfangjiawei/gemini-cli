@@ -344,3 +344,8 @@ export * from './voice/whisperTranscriptionProvider.js';
 export * from './voice/transcriptionFactory.js';
 export * from './voice/whisperModelManager.js';
 export { isBinaryAvailable } from './utils/binaryCheck.js';
+export {
+  materializeStreamingWriteBlocks,
+  type MaterializedFileInfo,
+  type StreamingMaterializeResult,
+} from './utils/streamingFileMaterializer.js';

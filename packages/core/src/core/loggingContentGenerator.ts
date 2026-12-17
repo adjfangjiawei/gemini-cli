@@ -827,7 +827,17 @@ export class LoggingContentGenerator implements ContentGenerator {
       for await (const response of stream) {
         responses.push(response);
         if (response.usageMetadata) {
-          lastUsageMetadata = response.usageMetadata;
+          if (!lastUsageMetadata) {
+            lastUsageMetadata = { ...response.usageMetadata };
+          } else {
+            const merged = { ...lastUsageMetadata } as Record<string, unknown>;
+            for (const [k, v] of Object.entries(response.usageMetadata)) {
+              if (typeof v === 'number' ? v > 0 : v !== undefined) {
+                merged[k] = v;
+              }
+            }
+            lastUsageMetadata = merged as GenerateContentResponseUsageMetadata;
+          }
         }
         if (traceProgress) {
           const parts =

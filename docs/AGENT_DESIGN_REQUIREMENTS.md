@@ -21,7 +21,7 @@
    - 放开单轮并行工具调用（只读 `Promise.all` + 不同路径编辑并发 + 复合批处理 `batch_ops`），一轮拿尽可能多信息、执行尽可能多命令，避免反复往返调 API。
    - 突破 600s/1800s 限制：纯流式 SSE + 思考块保活 + 客户端 `undici` `headersTimeout = 0` / `bodyTimeout = 0`（彻底取消本地流超时上限，无限等待）+ Stage-6 验证子进程无限超时 + 流式围栏 `<<<WRITE_FILE>>>` 实时落盘 + 断流/`MAX_TOKENS`/`continuationToken` 无缝续写 + 多步续思考。
 4. **做好缓存 + 完整线级可读抓包落盘（Turns #8, #10, #52, #58）**
-   - 上游隐式 KV Prefix Cache 保质期至少 1 小时，禁止频繁改动历史前缀破坏缓存。
+   - 上游隐式 KV Prefix Cache 保质期至少 1 小时，禁止频繁改动历史前缀破坏缓存；**全阶段（Stage 0/1A/1B/2/3/4/5）统一走 `@google/genai` SDK `config.getContentGenerator()` 主链路（携带 `x-goog-api-key`、`User-Agent: GeminiCLI-...`、`x-gemini-api-privileged-user-id`）并在多轮历史 `model` part 中完整保留 `thoughtSignature`**（实测已从裸 `fetch` 的 0% 缓存修复为 **88.3% 隐式 KV Prefix Cache 命中**；注意中转网关未开放显式 `/v1beta/cachedContents`）。
    - 每次 API 调用完整无截断保存请求与响应，并**自动将碎裂 SSE chunk 合并拼接**为单段整洁的 `thought` + `text` + `functionCalls` 写入 `response.json`，同时在同目录生成人类可直接阅读的 `response.md`；`pipeline_trace.jsonl` 合并保留非零 `usageMetadata` 并记录真实的 `thinkingLevel` / tokens / cache 命中 / 耗时。
 5. **动手前想透、自底向上一次写好、控量写码、源码高信息密度（Turns #25, #26, #44, #48, #49, #50, #51, #74）**
    - **禁止先写 demo / 简单构建文件再逐步迭代**，必须自底向上逐层一次性编写最终质量代码。

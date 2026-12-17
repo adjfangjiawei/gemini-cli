@@ -10,7 +10,12 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { glob } from 'glob';
-import type { Config, ResumedSessionData } from '@google/gemini-cli-core';
+import { ThinkingLevel, type Content, type Part } from '@google/genai';
+import {
+  LlmRole,
+  type Config,
+  type ResumedSessionData,
+} from '@google/gemini-cli-core';
 import type { LoadedSettings } from './config/settings.js';
 import { runNonInteractive } from './nonInteractiveCli.js';
 
@@ -223,56 +228,48 @@ function sha256(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-function getApiConnection(): { baseUrl: string; apiKey: string } {
-  const baseUrl = (
-    process.env['GOOGLE_GEMINI_BASE_URL'] ||
-    'https://generativelanguage.googleapis.com'
-  ).replace(/\/$/, '');
-  const apiKey = (
-    process.env['GEMINI_API_KEY'] ||
-    process.env['GOOGLE_API_KEY'] ||
-    ''
-  ).trim();
-  if (!apiKey) {
-    throw new Error(
-      'Autonomous orchestrator requires GEMINI_API_KEY (configure in ~/.gemini/.env).',
-    );
-  }
-  return { baseUrl, apiKey };
-}
-
 interface CleanRoomResult {
   text: string;
   thought: string;
+  modelParts: Part[];
   durationMs: number;
   finishReason: string | null;
   promptTokens: number;
+  cachedTokens: number;
   candidatesTokens: number;
 }
 
+function toThinkingLevelEnum(level: string): ThinkingLevel {
+  const norm = level.trim().toUpperCase();
+  if (norm === 'LOW') return ThinkingLevel.LOW;
+  return ThinkingLevel.HIGH;
+}
+
 async function cleanRoomStreamCall(opts: {
+  config: Config;
   stageName: string;
   model: string;
   thinkingLevel: string;
   systemPrompt: string;
   userPrompt: string;
-  priorTurns?: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  priorTurns?: Content[];
   outDir: string;
   traceFile: string;
   steer?: AutonomousSteerController;
   maxContinuations?: number;
   readablePath?: string;
 }): Promise<CleanRoomResult> {
-  const { baseUrl, apiKey } = getApiConnection();
+  const contentGenerator = opts.config.getContentGenerator();
   const maxCont = opts.maxContinuations ?? 3;
 
   let fullText = '';
   let fullThought = '';
+  let lastThoughtSig: string | undefined;
   let totalDurationMs = 0;
   let lastPromptTokens = 0;
+  let lastCachedTokens = 0;
   let totalCandidatesTokens = 0;
   let finishReason: string | null = null;
-  let continuationToken: string | null = null;
 
   for (let attempt = 0; attempt <= maxCont; attempt++) {
     const isCont = attempt > 0;
@@ -283,13 +280,16 @@ async function cleanRoomStreamCall(opts: {
       ? opts.steer.createStepAbortController()
       : new AbortController();
 
-    const prefixTurns = opts.priorTurns ?? [];
-    const contents = isCont
+    const prefixTurns: Content[] = opts.priorTurns ?? [];
+    const contModelPart: Part = lastThoughtSig
+      ? ({ text: fullText, thoughtSignature: lastThoughtSig } as Part)
+      : { text: fullText };
+    const contents: Content[] = isCont
       ? fullText.length > 0
         ? [
             ...prefixTurns,
             { role: 'user', parts: [{ text: opts.userPrompt }] },
-            { role: 'model', parts: [{ text: fullText }] },
+            { role: 'model', parts: [contModelPart] },
             {
               role: 'user',
               parts: [
@@ -305,73 +305,32 @@ async function cleanRoomStreamCall(opts: {
               role: 'user',
               parts: [
                 {
-                  text: `${opts.userPrompt}\n\n<prior_reasoning_checkpoint>\nYour previous stream hit an upstream 600s timeout while finishing deep thinking before outputting final text. Your completed reasoning notes are preserved below—DO NOT re-derive from scratch; immediately output the COMPLETE, exhaustive final specification/document right now!\n\n${fullThought.slice(-36000)}\n</prior_reasoning_checkpoint>`,
+                  text: `${opts.userPrompt}\n\n<prior_reasoning_checkpoint>\nYour previous stream hit an upstream timeout while finishing deep thinking before outputting final text. Your completed reasoning notes are preserved below—DO NOT re-derive from scratch; immediately output the COMPLETE, exhaustive final specification/document right now!\n\n${fullThought.slice(-36000)}\n</prior_reasoning_checkpoint>`,
                 },
               ],
             },
           ]
       : [...prefixTurns, { role: 'user', parts: [{ text: opts.userPrompt }] }];
 
-    const payload: Record<string, unknown> = {
-      systemInstruction: { parts: [{ text: opts.systemPrompt }] },
-      contents,
-      generationConfig: {
-        maxOutputTokens: 1_048_576,
-        thinkingConfig: {
-          includeThoughts: true,
-          thinkingLevel: activeThinking,
-        },
-      },
-    };
-    if (isCont && continuationToken) {
-      payload['continuationToken'] = continuationToken;
-    }
-
-    const dumpPrefix = path.join(opts.outDir, subStage);
-    await fs.writeFile(
-      `${dumpPrefix}-request.json`,
-      JSON.stringify(payload, null, 2),
-      'utf8',
-    );
     const reqKB = (
-      Buffer.byteLength(JSON.stringify(payload), 'utf8') / 1024
+      Buffer.byteLength(
+        JSON.stringify({ systemInstruction: opts.systemPrompt, contents }),
+        'utf8',
+      ) / 1024
     ).toFixed(1);
     opts.steer?.emit(
       'stage',
-      `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB}`,
+      `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB} (via @google/genai SDK)`,
     );
     if (!opts.steer) {
       process.stderr.write(
-        `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB}\n`,
+        `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB} (via @google/genai SDK)\n`,
       );
     }
 
-    const url = `${baseUrl}/v1beta/models/${opts.model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: ac.signal,
-      });
-    } catch (err) {
-      if (ac.signal.aborted && ac.signal.reason instanceof ImmediateSteerInterrupt) {
-        throw ac.signal.reason;
-      }
-      throw err;
-    }
+    const prevPassId = process.env['GEMINI_ACTIVE_PASS_ID'];
+    process.env['GEMINI_ACTIVE_PASS_ID'] = subStage;
 
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(
-        `[AutoPipeline:${subStage}] HTTP ${res.status}: ${errBody.slice(0, 600)}`,
-      );
-    }
-
-    const reader = res.body!.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
     let text = '';
     let thought = '';
     let usage: Record<string, number> = {};
@@ -380,60 +339,52 @@ async function cleanRoomStreamCall(opts: {
     let lastLog = t0;
 
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = buf.indexOf('\n')) !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line.startsWith('data:')) continue;
-          const rawJson = line.slice(5).trim();
-          if (!rawJson || rawJson === '[DONE]') continue;
-          let obj: {
-            usageMetadata?: Record<string, number>;
-            continuationToken?: string;
-            continuation_token?: string;
-            candidates?: Array<{
-              finishReason?: string;
-              content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-            }>;
-          };
-          try {
-            obj = JSON.parse(rawJson);
-          } catch {
-            continue;
-          }
-          chunks++;
-          if (typeof obj.continuationToken === 'string' && obj.continuationToken.length > 0) {
-            continuationToken = obj.continuationToken;
-          } else if (typeof obj.continuation_token === 'string' && obj.continuation_token.length > 0) {
-            continuationToken = obj.continuation_token;
-          }
-          if (obj.usageMetadata) {
-            for (const [k, v] of Object.entries(obj.usageMetadata)) {
-              if (typeof v === 'number' && v > 0) {
-                usage[k] = v;
-              }
+      const stream = await contentGenerator.generateContentStream(
+        {
+          model: opts.model,
+          contents,
+          config: {
+            systemInstruction: { parts: [{ text: opts.systemPrompt }] },
+            maxOutputTokens: 1_048_576,
+            thinkingConfig: {
+              includeThoughts: true,
+              thinkingLevel: toThinkingLevelEnum(activeThinking),
+            },
+            abortSignal: ac.signal,
+          },
+        },
+        subStage,
+        LlmRole.MAIN,
+      );
+
+      for await (const chunk of stream) {
+        chunks++;
+        if (chunk.usageMetadata) {
+          for (const [k, v] of Object.entries(chunk.usageMetadata)) {
+            if (typeof v === 'number' && v > 0) {
+              usage[k] = v;
             }
           }
-          for (const c of obj.candidates || []) {
-            if (c.finishReason) finishReason = c.finishReason;
-            for (const p of c.content?.parts || []) {
-              if (typeof p.text === 'string') {
-                if (p.thought) thought += p.text;
-                else text += p.text;
-              }
+        }
+        for (const c of chunk.candidates || []) {
+          if (c.finishReason) finishReason = String(c.finishReason);
+          for (const p of c.content?.parts || []) {
+            const sig = (p as { thoughtSignature?: string }).thoughtSignature;
+            if (typeof sig === 'string' && sig.length > 0) {
+              lastThoughtSig = sig;
+            }
+            if (typeof p.text === 'string') {
+              if (p.thought) thought += p.text;
+              else text += p.text;
             }
           }
-          const now = Date.now();
-          if (now - lastLog >= 20000) {
-            lastLog = now;
-            const progressMsg = `[AutoPipeline:${subStage}] streaming chunks=${chunks} thoughtChars=${thought.length} textChars=${text.length} elapsed=${Math.round((now - t0) / 1000)}s`;
-            if (opts.steer) opts.steer.emit('info', progressMsg);
-            else process.stderr.write(`${progressMsg}\n`);
-          }
+        }
+        const now = Date.now();
+        if (now - lastLog >= 20000) {
+          lastLog = now;
+          const progressMsg = `[AutoPipeline:${subStage}] streaming chunks=${chunks} thoughtChars=${thought.length} textChars=${text.length} elapsed=${Math.round((now - t0) / 1000)}s`;
+          if (opts.steer) opts.steer.emit('info', progressMsg);
+          else process.stderr.write(`${progressMsg}\n`);
         }
       }
     } catch (err) {
@@ -441,16 +392,21 @@ async function cleanRoomStreamCall(opts: {
         throw ac.signal.reason;
       }
       throw err;
+    } finally {
+      if (prevPassId === undefined) delete process.env['GEMINI_ACTIVE_PASS_ID'];
+      else process.env['GEMINI_ACTIVE_PASS_ID'] = prevPassId;
     }
 
     const durationMs = Date.now() - t0;
     totalDurationMs += durationMs;
     lastPromptTokens = usage['promptTokenCount'] ?? 0;
+    lastCachedTokens = usage['cachedContentTokenCount'] ?? 0;
     const candTok = usage['candidatesTokenCount'] ?? 0;
     totalCandidatesTokens += candTok;
     fullText += text;
     fullThought += thought;
 
+    const dumpPrefix = path.join(opts.outDir, subStage);
     await fs.writeFile(
       `${dumpPrefix}-response.json`,
       JSON.stringify(
@@ -462,6 +418,7 @@ async function cleanRoomStreamCall(opts: {
           durationMs,
           finishReason,
           usageMetadata: usage,
+          hasThoughtSignature: Boolean(lastThoughtSig),
           thoughtChars: thought.length,
           textChars: text.length,
           thought,
@@ -473,12 +430,16 @@ async function cleanRoomStreamCall(opts: {
       'utf8',
     );
 
+    const hitPct =
+      lastPromptTokens > 0
+        ? `${Math.round((lastCachedTokens / lastPromptTokens) * 100)}%`
+        : '0%';
     const responseMd = [
       `# ${subStage}`,
       '',
       `- **Timestamp**: ${new Date().toISOString()}`,
       `- **Model**: \`${opts.model}\` | **ThinkingLevel**: \`${activeThinking}\` | **Duration**: ${Math.round(durationMs / 1000)}s | **Finish**: \`${finishReason ?? 'UNKNOWN'}\``,
-      `- **Tokens**: in=${lastPromptTokens} (cached=${usage['cachedContentTokenCount'] ?? 0}), out=${candTok}`,
+      `- **Tokens**: in=${lastPromptTokens} (cached=${lastCachedTokens} / ${hitPct}), out=${candTok}`,
       '',
       ...(thought.trim().length > 0
         ? ['## Thinking', '', thought.trim(), '', '---', '']
@@ -490,22 +451,7 @@ async function cleanRoomStreamCall(opts: {
     ].join('\n');
     await fs.writeFile(`${dumpPrefix}-response.md`, responseMd, 'utf8');
 
-    const traceEntry = {
-      timestamp: new Date().toISOString(),
-      role: 'autonomous_pipeline',
-      stage: subStage,
-      model: opts.model,
-      thinkingLevel: activeThinking,
-      durationMs,
-      finishReason,
-      promptTokens: lastPromptTokens,
-      cachedTokens: usage['cachedContentTokenCount'] ?? 0,
-      candidatesTokens: candTok,
-      thoughtChars: thought.length,
-      textChars: text.length,
-    };
-    await fs.appendFile(opts.traceFile, JSON.stringify(traceEntry) + '\n', 'utf8');
-    const doneMsg = `[AutoPipeline:${subStage}] DONE dur=${Math.round(durationMs / 1000)}s in=${traceEntry.promptTokens} (cached=${traceEntry.cachedTokens}) out=${candTok} finish=${finishReason}`;
+    const doneMsg = `[AutoPipeline:${subStage}] DONE dur=${Math.round(durationMs / 1000)}s in=${lastPromptTokens} (cached=${lastCachedTokens} / ${hitPct}) out=${candTok} finish=${finishReason}`;
     if (opts.steer) opts.steer.emit('stage', doneMsg);
     else process.stderr.write(`${doneMsg}\n`);
 
@@ -524,11 +470,15 @@ async function cleanRoomStreamCall(opts: {
   await fs.writeFile(path.join(opts.outDir, `${opts.stageName}.md`), fullText, 'utf8');
   if (opts.readablePath) {
     await fs.mkdir(path.dirname(opts.readablePath), { recursive: true });
+    const hitPct =
+      lastPromptTokens > 0
+        ? `${Math.round((lastCachedTokens / lastPromptTokens) * 100)}%`
+        : '0%';
     const readableDoc = [
       `# ${opts.stageName}`,
       '',
       `- **Model**: \`${opts.model}\` | **ThinkingLevel**: \`${opts.thinkingLevel}\` | **Duration**: ${Math.round(totalDurationMs / 1000)}s | **Finish**: \`${finishReason ?? 'UNKNOWN'}\``,
-      `- **Tokens**: in=${lastPromptTokens}, out=${totalCandidatesTokens} | **Text**: ${fullText.length} chars | **Thought**: ${fullThought.length} chars`,
+      `- **Tokens**: in=${lastPromptTokens} (cached=${lastCachedTokens} / ${hitPct}), out=${totalCandidatesTokens} | **Text**: ${fullText.length} chars | **Thought**: ${fullThought.length} chars`,
       '',
       ...(fullThought.trim().length > 0
         ? ['<details>', '<summary>Deep Thinking Process (click to expand)</summary>', '', fullThought.trim(), '', '</details>', '', '---', '']
@@ -538,12 +488,19 @@ async function cleanRoomStreamCall(opts: {
     ].join('\n');
     await fs.writeFile(opts.readablePath, readableDoc, 'utf8');
   }
+  const modelParts: Part[] = [
+    lastThoughtSig
+      ? ({ text: fullText, thoughtSignature: lastThoughtSig } as Part)
+      : { text: fullText },
+  ];
   return {
     text: fullText,
     thought: fullThought,
+    modelParts,
     durationMs: totalDurationMs,
     finishReason,
     promptTokens: lastPromptTokens,
+    cachedTokens: lastCachedTokens,
     candidatesTokens: totalCandidatesTokens,
   };
 }
@@ -600,6 +557,7 @@ function deterministicCompressFile(relPath: string, raw: string): string {
 }
 
 async function syncDenseLogicCache(opts: {
+  config: Config;
   rootDir: string;
   model: string;
   outDir: string;
@@ -676,6 +634,7 @@ async function syncDenseLogicCache(opts: {
       .join('\n\n');
     try {
       const res = await cleanRoomStreamCall({
+        config: opts.config,
         stageName: `${opts.stageTag}-dense-ir-b${b + 1}`,
         model: opts.model,
         thinkingLevel: 'HIGH',
@@ -1413,6 +1372,7 @@ export async function runAutonomousPipeline(
       beforeText = await fs.readFile(beforeIrPath, 'utf8');
     } else {
       const stage0 = await syncDenseLogicCache({
+        config,
         rootDir,
         model: helperModel,
         outDir: state.outDir,
@@ -1491,6 +1451,7 @@ export async function runAutonomousPipeline(
           await absorbPendingSteering();
           try {
             const s1a = await cleanRoomStreamCall({
+              config,
               stageName: 'stage1a-architecture',
               model,
               thinkingLevel: 'HIGH',
@@ -1605,7 +1566,7 @@ export async function runAutonomousPipeline(
 
         // Maintain an append-only multi-turn audit conversation so Turn 1 (Env + Reqs + Base Blueprint)
         // stays 100% bit-for-bit immutable across ALL audit rounds -> 85%-95% KV Prefix Cache hit!
-        const auditTurns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+        const auditTurns: Content[] = [];
         let auditRound = state.stage1aAuditRound ?? 0;
         let lastPassChangedBlueprint = true;
         let lastPatchFeedback = '';
@@ -1649,6 +1610,7 @@ export async function runAutonomousPipeline(
 
           try {
             const auditRes = await cleanRoomStreamCall({
+              config,
               stageName: `stage1a-audit-r${rLabel}`,
               model,
               thinkingLevel: 'HIGH',
@@ -1662,9 +1624,9 @@ export async function runAutonomousPipeline(
               readablePath: path.join(readableDir, `00-stage1a-r${rLabel}-audit.md`),
             });
 
-            // Append this turn verbatim to preserve exact immutable KV prefix for the next round!
+            // Append this turn verbatim (INCLUDING thoughtSignature!) to preserve exact immutable KV prefix for the next round!
             auditTurns.push({ role: 'user', parts: [{ text: currentAuditPrompt }] });
-            auditTurns.push({ role: 'model', parts: [{ text: auditRes.text }] });
+            auditTurns.push({ role: 'model', parts: auditRes.modelParts });
 
             const convergedMatch = auditRes.text.match(
               /ARCHITECTURE_CONVERGED:\s*(YES|NO)/i,
@@ -1849,6 +1811,7 @@ export async function runAutonomousPipeline(
 
               try {
                 const s1b = await cleanRoomStreamCall({
+                  config,
                   stageName: batchStageName,
                   model,
                   thinkingLevel: 'HIGH',
@@ -2049,6 +2012,7 @@ export async function runAutonomousPipeline(
           `[AutoPipeline:stage2:EPOCH] Refreshing full-repo L1 Compressed Logic Representation before ${ms.id} (epochMilestones=${milestonesInCurrentEpoch}, promptTokens=${lastPromptTokens})...`,
         );
         await syncDenseLogicCache({
+          config,
           rootDir,
           model: helperModel,
           outDir: state.outDir,
@@ -2285,6 +2249,7 @@ export async function runAutonomousPipeline(
       // Triggers a batched LLM Semantic Dense-IR compile call ONLY once >=35KB of
       // uncompiled source accumulates (zero short calls), and mirrors every file immediately.
       const irSync = await syncDenseLogicCache({
+        config,
         rootDir,
         model: helperModel,
         outDir: state.outDir,
@@ -2329,6 +2294,7 @@ export async function runAutonomousPipeline(
           latestIrStats,
         );
         await syncDenseLogicCache({
+          config,
           rootDir,
           model: helperModel,
           outDir: state.outDir,
@@ -2364,6 +2330,7 @@ export async function runAutonomousPipeline(
         let reviewText = '';
         try {
           const r = await cleanRoomStreamCall({
+            config,
             stageName: `stage3-cleanroom-review-r${round}`,
             model,
             thinkingLevel: 'HIGH',
@@ -2459,6 +2426,7 @@ export async function runAutonomousPipeline(
         await absorbPendingSteering();
         try {
           const s4 = await cleanRoomStreamCall({
+            config,
             stageName: 'stage4-formal-verify-ir',
             model,
             thinkingLevel: 'HIGH',
@@ -2516,6 +2484,7 @@ export async function runAutonomousPipeline(
       ].join('\n');
 
       const s5 = await cleanRoomStreamCall({
+        config,
         stageName: 'stage5-formal-verify-codegen',
         model,
         thinkingLevel: 'HIGH',

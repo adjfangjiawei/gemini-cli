@@ -585,6 +585,7 @@ async function syncDenseLogicCache(opts: {
   stageTag: string;
   steer?: AutonomousSteerController;
   minBytesToInvokeLlm?: number;
+  minFilesToInvokeLlm?: number;
 }): Promise<{ totalFiles: number; compiledNow: number; cacheHits: number }> {
   const cacheDir = path.join(opts.rootDir, '.gemini', 'dense-nl-cache');
   await fs.mkdir(cacheDir, { recursive: true });
@@ -616,11 +617,12 @@ async function syncDenseLogicCache(opts: {
   }
 
   const threshold = opts.minBytesToInvokeLlm ?? 18_000;
-  if (uncached.length < 3 || uncachedBytes < threshold) {
+  const minFiles = opts.minFilesToInvokeLlm ?? 1;
+  if (uncached.length < minFiles || uncachedBytes < threshold) {
     return { totalFiles: files.length, compiledNow: 0, cacheHits };
   }
 
-  const MAX_BATCH_BYTES = 200_000;
+  const MAX_BATCH_BYTES = 260_000;
   const batches: Array<typeof uncached> = [];
   let cur: typeof uncached = [];
   let curBytes = 0;
@@ -2138,10 +2140,10 @@ export async function runAutonomousPipeline(
         milestonesInCurrentEpoch >= EPOCH_MAX_MILESTONES ||
         lastPromptTokens >= EPOCH_PROMPT_TOKEN_THRESHOLD;
 
-      if (shouldStartCleanEpoch && authorSessionInitialized) {
+      if (shouldStartCleanEpoch && (authorSessionInitialized || state.completedMilestones.length > 0)) {
         steer.emit(
           'stage',
-          `[AutoPipeline:stage2:EPOCH] Refreshing full-repo L1 Compressed Logic Representation before ${ms.id} (epochMilestones=${milestonesInCurrentEpoch}, promptTokens=${lastPromptTokens})...`,
+          `[AutoPipeline:stage2:EPOCH] Batch-compiling uncompiled repo files into L1 Compressed Logic Representation before ${ms.id} (epochMilestones=${milestonesInCurrentEpoch}, promptTokens=${lastPromptTokens})...`,
         );
         await syncDenseLogicCache({
           config,
@@ -2151,7 +2153,8 @@ export async function runAutonomousPipeline(
           traceFile: state.traceFile,
           stageTag: `stage2-epoch-${ms.id}`,
           steer,
-          minBytesToInvokeLlm: 12_000,
+          minBytesToInvokeLlm: 1,
+          minFilesToInvokeLlm: 1,
         });
         latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
       }
@@ -2377,19 +2380,10 @@ export async function runAutonomousPipeline(
       state.completedMilestones.push(ms.id);
       await savePipelineState(rootDir, state);
 
-      // Keep the human-inspectable compressed representation continuously up-to-date!
-      // Triggers a batched LLM Semantic Dense-IR compile call ONLY once >=35KB of
-      // uncompiled source accumulates (zero short calls), and mirrors every file immediately.
-      const irSync = await syncDenseLogicCache({
-        config,
-        rootDir,
-        model: helperModel,
-        outDir: state.outDir,
-        traceFile: state.traceFile,
-        stageTag: `stage2-${ms.id}`,
-        steer,
-        minBytesToInvokeLlm: 35_000,
-      });
+      // Mirror the live deterministic compressed representation immediately after each
+      // milestone (0 API calls) so humans can inspect progress in real time, while
+      // batching LLM Semantic Dense-IR compilation strictly at Epoch boundaries (every
+      // ~5 milestones / ~200-260KB) to avoid redundant uncached per-milestone calls!
       latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
       const irRatio =
         latestIrStats.totalIrBytes > 0
@@ -2397,7 +2391,7 @@ export async function runAutonomousPipeline(
           : '1.00';
       steer.emit(
         'info',
-        `[AutoPipeline:compressed-ir] Mirrored ${latestIrStats.totalFiles} files (${(latestIrStats.totalRawBytes / 1024).toFixed(1)}KB -> ${(latestIrStats.totalIrBytes / 1024).toFixed(1)}KB, ${irRatio}x | LLM-DENSE=${latestIrStats.llmDenseCount}, DET=${latestIrStats.deterministicCount}, compiledNow=${irSync.compiledNow}) -> .gemini/compressed-ir/ALL_COMPRESSED_REPO.md`,
+        `[AutoPipeline:compressed-ir] Mirrored ${latestIrStats.totalFiles} files (${(latestIrStats.totalRawBytes / 1024).toFixed(1)}KB -> ${(latestIrStats.totalIrBytes / 1024).toFixed(1)}KB, ${irRatio}x | LLM-DENSE=${latestIrStats.llmDenseCount}, DET=${latestIrStats.deterministicCount}) -> .gemini/compressed-ir/ALL_COMPRESSED_REPO.md`,
       );
       await writeLiveStatusDashboard(
         rootDir,

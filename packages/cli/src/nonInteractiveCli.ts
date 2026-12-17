@@ -358,24 +358,33 @@ export async function runNonInteractive(
       }
 
       if (!query) {
-        const { processedQuery, error } = await handleAtCommand({
-          query: input,
-          config,
-          addItem: (_item, _timestamp) => 0,
-          onDebugMessage: () => {},
-          messageId: Date.now(),
-          signal: abortController.signal,
-          escapePastedAtSymbols: false,
-        });
-        if (error || !processedQuery) {
-          // An error occurred during @include processing (e.g., file not found).
-          // The error message is already logged by handleAtCommand.
-          throw new FatalInputError(
-            error || 'Exiting due to an error processing the @ command.',
-          );
+        if (isEmbeddedOrchestratorCall) {
+          // Programmatic pipeline prompts embed L1 compressed logic IR containing
+          // `@Lstart-Lend` line anchors and `@rel/path` headers. Never run user
+          // `@file` glob expansion on them (which would silently attach raw repo
+          // files, destroy L1 compression, bloat contents[0] into dozens of parts,
+          // and break implicit KV Prefix Caching).
+          query = [{ text: input }];
+        } else {
+          const { processedQuery, error } = await handleAtCommand({
+            query: input,
+            config,
+            addItem: (_item, _timestamp) => 0,
+            onDebugMessage: () => {},
+            messageId: Date.now(),
+            signal: abortController.signal,
+            escapePastedAtSymbols: false,
+          });
+          if (error || !processedQuery) {
+            // An error occurred during @include processing (e.g., file not found).
+            // The error message is already logged by handleAtCommand.
+            throw new FatalInputError(
+              error || 'Exiting due to an error processing the @ command.',
+            );
+          }
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+          query = processedQuery as Part[];
         }
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-        query = processedQuery as Part[];
       }
 
       // Emit user message event for streaming JSON
@@ -912,7 +921,7 @@ export async function runNonInteractive(
                 role: 'user',
                 parts: [
                   {
-                    text: `[DEEP-THINK CONTINUATION PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases} — ADVERSARIAL ANTI-DEMO CRITIQUE & PER-FILE BLUEPRINT EXPANSION]\nStill do NOT write files yet. Assume a ruthless principal systems engineer just REJECTED your Phase-1 blueprint as **"still too close to a shallow textbook demo / minimal homework sketch."**\nGo through **EVERY SINGLE PLANNED FILE** one by one and ruthlessly expose:\n1. Where did you oversimplify a real production mechanism into a naive happy-path or toy wrapper?\n2. Which real-world lifecycle, reclamation, caching/fast-path, growth/backpressure, concurrency/isolation, crash/error recovery, observability, or degenerate-input paths did you omit or hand-wave?\n3. Where did you lazily collapse distinct responsibilities or skip hard operational modes instead of engineering them completely?\nNow EXPAND and LOCK the upgraded, production-complete **Per-File Detail Blueprint** incorporating EVERY missing mechanism, data structure, state transition, invariant, and boundary guard—with ZERO demo shortcuts remaining—so Execution can implement it verbatim.`,
+                    text: `[DEEP-THINK CONTINUATION PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases} — ADVERSARIAL ANTI-DEMO CRITIQUE & PER-FILE BLUEPRINT EXPANSION]\nStill do NOT write files yet. Assume a ruthless principal systems engineer just REJECTED your Phase-1 blueprint as **"still too close to a shallow textbook demo / minimal homework sketch."**\nGo through **EVERY SINGLE PLANNED FILE** one by one and ruthlessly expose:\n1. Where did you oversimplify a real production mechanism into a naive happy-path or toy wrapper?\n2. Which real-world lifecycle, reclamation, caching/fast-path, growth/backpressure, concurrency/isolation, crash/error recovery, observability, or degenerate-input paths did you omit or hand-wave?\n3. Where did you lazily collapse distinct responsibilities or skip hard operational modes instead of engineering them completely?\nNow EXPAND and LOCK the upgraded, production-complete **Per-File Detail Blueprint** incorporating EVERY missing mechanism, data structure, state transition, invariant, and boundary guard—with ZERO demo shortcuts remaining—so Execution can implement it verbatim.\nMANDATORY VISIBLE OUTPUT: You MUST emit this complete upgraded Markdown critique and locked Per-File Blueprint directly as visible response text in THIS turn (NEVER end your turn with only internal thoughts or an empty/whitespace response).`,
                   },
                 ],
               },
@@ -931,7 +940,7 @@ export async function runNonInteractive(
                 role: 'user',
                 parts: [
                   {
-                    text: `[EXECUTION PHASE — EXPANDED PER-FILE BLUEPRINT LOCKED (ZERO COMPRESSION, PACED 1–2 FILES/TURN)]\nYour expanded per-file production blueprint above is approved and locked. Implement **100% of EVERY planned mechanism, data structure, fast/slow path, lifecycle/reclamation policy, concurrency protocol, diagnostic hook, and boundary guard**—STRICTLY FORBIDDEN from silently simplifying, summarizing away, or compressing the locked design back into a minimal demo while coding!\n1. **PACED HIGH-DEPTH STREAMING EMISSION (AT MOST 1–2 PRIMARY FILES PER TURN — NEVER RUSH OR DUMP TOO MANY FILES AT ONCE!):**\n   - Do NOT cram 3+ heavy implementation files into one generation turn (that causes shallow demo compression and gateway timeouts!).\n   - Emit **AT MOST 1–2 primary source files in this turn** (e.g., 1 single complex file, or 1 paired interface + implementation, plus any tiny build-registration update if needed) using exact plain-text fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim uncompressed production file implementing 100% of the expanded locked blueprint (ZERO stubs/TODOs, ZERO silent simplification)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\n   - NEVER stuff large files into \`batch_ops({ writes: [...] })\` JSON! Our CLI flushes every \`<<<WRITE_FILE>>>\` block LIVE to disk during streaming and immediately resumes you on the SAME warm KV-cached session if additional files remain for this unit.\n2. **CONSOLIDATED REAL BUILD GATE:** Once ALL files for this unit are on disk, run ALL build and verification commands together in ONE \`batch_ops({ commands: [...] })\` call. If real build output reveals ANY errors, NEVER debug them 1 tiny command per turn—batch ALL diagnostic reads, ALL fixes (via \`<<<WRITE_FILE>>>\`), and ALL re-verification commands into **ONE consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
+                    text: `[EXECUTION PHASE — EXPANDED PER-FILE BLUEPRINT LOCKED (ZERO COMPRESSION, PACED 1–2 FILES/TURN)]\nYour expanded per-file production blueprint above is approved and locked. Implement **100% of EVERY planned mechanism, data structure, fast/slow path, lifecycle/reclamation policy, concurrency protocol, diagnostic hook, and boundary guard**—STRICTLY FORBIDDEN from silently simplifying, summarizing away, or compressing the locked design back into a minimal demo while coding!\n1. **PACED HIGH-DEPTH STREAMING EMISSION (AT MOST 1–2 PRIMARY FILES PER TURN — NEVER RUSH OR DUMP TOO MANY FILES AT ONCE!):**\n   - Do NOT cram 3+ heavy implementation files into one generation turn (that causes shallow demo compression and gateway timeouts!).\n   - Emit **AT MOST 1–2 primary source files in this turn** (e.g., 1 single complex file, or 1 paired interface + implementation, plus any tiny build-registration update if needed) using exact plain-text fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim uncompressed production file implementing 100% of the expanded locked blueprint (ZERO stubs/TODOs, ZERO silent simplification)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\n   - NEVER stuff large files into \`batch_ops({ writes: [...] })\` JSON! Our CLI flushes every \`<<<WRITE_FILE>>>\` block LIVE to disk during streaming and immediately resumes you on the SAME warm KV-cached session if additional files remain for this unit.\n2. **CONSOLIDATED REAL BUILD GATE:** Once ALL files for this unit are on disk, run ALL build and verification commands together in ONE \`batch_ops({ commands: [...] })\` call. If real build output reveals ANY errors, NEVER debug them 1 tiny command per turn—batch ALL diagnostic reads, ALL surgical fixes (prefer targeted \`replace\` edits for localized compiler fixes; use \`<<<WRITE_FILE>>>\` only when rewriting a full file), and ALL re-verification commands into **ONE consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
                   },
                 ],
               },

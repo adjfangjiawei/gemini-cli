@@ -1886,8 +1886,7 @@ export async function runAutonomousPipeline(
         cwd: rootDir,
         env: { ...process.env, VERIFY_OUT_DIR: verifyOutDir },
         encoding: 'utf8',
-        timeout: 600_000,
-        maxBuffer: 20 * 1024 * 1024,
+        maxBuffer: 50 * 1024 * 1024,
       });
       verifyExit = execRes.status ?? 1;
       verifyOutput = `${execRes.stdout || ''}\n${execRes.stderr || ''}`.trim();

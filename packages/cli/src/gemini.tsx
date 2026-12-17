@@ -55,13 +55,13 @@ import dns from 'node:dns';
 import * as path from 'node:path';
 import { Agent as UndiciAgent, setGlobalDispatcher } from 'undici';
 
-// Prevent Node.js built-in undici fetch from locally killing long 500K+ token
-// prefills or 10+ minute deep-thinking SSE streams at the default 300s timeout.
+// Disable Node.js built-in undici headersTimeout & bodyTimeout completely (0 = infinite)
+// so massive 500K+ token prefills and multi-hour deep-thinking SSE streams are NEVER killed locally.
 try {
   setGlobalDispatcher(
     new UndiciAgent({
-      headersTimeout: 1_800_000,
-      bodyTimeout: 1_800_000,
+      headersTimeout: 0,
+      bodyTimeout: 0,
       connectTimeout: 60_000,
     }),
   );

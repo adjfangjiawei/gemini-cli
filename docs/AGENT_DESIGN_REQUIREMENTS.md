@@ -19,7 +19,7 @@
    - 释放 Gemini 4 百万输出上限（`maxOutputTokens = 1,048,576`），不设人工 64K 天花板。
    - 单次读文件上限 **≥ 20 万行**（现 `250,000` 行 / `100MB`）；Shell/工具输出上限 2MB–4MB；`MAX_TURNS = 1000`。
    - 放开单轮并行工具调用（只读 `Promise.all` + 不同路径编辑并发 + 复合批处理 `batch_ops`），一轮拿尽可能多信息、执行尽可能多命令，避免反复往返调 API。
-   - 突破 600s 限制：纯流式 SSE + 思考块保活 + 客户端 `undici` `headersTimeout`/`bodyTimeout = 1,800,000ms`（30 分钟）+ 流式围栏 `<<<WRITE_FILE>>>` 实时落盘 + 断流/`MAX_TOKENS` 锚点无缝续写 + 多步续思考。
+   - 突破 600s 限制：纯流式 SSE + 思考块保活 + 客户端 `undici` `headersTimeout = 0` / `bodyTimeout = 0`（彻底取消本地流超时上限，无限等待）+ 流式围栏 `<<<WRITE_FILE>>>` 实时落盘 + 断流/`MAX_TOKENS` 锚点无缝续写 + 多步续思考。
 4. **做好缓存 + 完整线级抓包落盘（Turns #8, #10, #52, #58）**
    - 上游隐式 KV Prefix Cache 保质期至少 1 小时，禁止频繁改动历史前缀破坏缓存。
    - 每次 API 调用完整无截断保存请求与响应（`request.json`、`system-prompt.txt`、`response.json`、`pipeline_trace.jsonl` 必须记录真实的 `thinkingLevel` / tokens / cache 命中 / 耗时），用于对照排查任何与目标相悖的提示词或降级 bug。

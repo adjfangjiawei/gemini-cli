@@ -21,7 +21,7 @@
    - 放开单轮并行工具调用（只读 `Promise.all` + 不同路径编辑并发 + 复合批处理 `batch_ops`），一轮拿尽可能多信息、执行尽可能多命令，避免反复往返调 API。
    - 突破 600s/1800s 限制：纯流式 SSE + 思考块保活 + 客户端 `undici` `headersTimeout = 0` / `bodyTimeout = 0`（彻底取消本地流超时上限，无限等待）+ Stage-6 验证子进程无限超时 + 流式围栏 `<<<WRITE_FILE>>>` 实时落盘 + 断流/`MAX_TOKENS`/`continuationToken` 无缝续写 + 多步续思考。
 4. **做好缓存 + 完整线级可读抓包落盘（Turns #8, #10, #52, #58）**
-   - 上游隐式 KV Prefix Cache 保质期至少 1 小时，禁止频繁改动历史前缀破坏缓存；**全阶段（Stage 0/1A/1B/2/3/4/5）统一走 `@google/genai` SDK `config.getContentGenerator()` 主链路（携带 `x-goog-api-key`、`User-Agent: GeminiCLI-...`、`x-gemini-api-privileged-user-id`）并在多轮历史 `model` part 中完整保留 `thoughtSignature`**（实测已从裸 `fetch` 的 0% 缓存修复为 **88.3% 隐式 KV Prefix Cache 命中**；注意中转网关未开放显式 `/v1beta/cachedContents`）。
+   - 上游隐式 KV Prefix Cache 保质期至少 1 小时，禁止频繁改动历史前缀破坏缓存；**全阶段（Stage 0/1A/1B/2/3/4/5）统一走 `@google/genai` SDK `config.getContentGenerator()` 主链路（携带 `x-goog-api-key`、`User-Agent: GeminiCLI-...`、`x-gemini-api-privileged-user-id`）并在多轮历史 `model` part 中完整保留 `thoughtSignature`**（实测已从裸 `fetch` 的 0% 缓存修复为 **88.3%–90.7% 隐式 KV Prefix Cache 命中**；且 `cleanRoomStreamCall` 发生 `-contN` 断流续写时严格按服务器实际执行的追加轮次 `committedTurns` 入账，每轮 `thoughtSignature` 仅绑定生成该段内容的精确 `model` 轮，绝不将续写结果合并伪造成单轮破坏前缀与签名链；注意中转网关未开放显式 `/v1beta/cachedContents`）。
    - 每次 API 调用完整无截断保存请求与响应，并**自动将碎裂 SSE chunk 合并拼接**为单段整洁的 `thought` + `text` + `functionCalls` 写入 `response.json`，同时在同目录生成人类可直接阅读的 `response.md`；`pipeline_trace.jsonl` 合并保留非零 `usageMetadata` 并记录真实的 `thinkingLevel` / tokens / cache 命中 / 耗时。
 5. **动手前想透、自底向上一次写好、控量写码、源码高信息密度（Turns #25, #26, #44, #48, #49, #50, #51, #74）**
    - **禁止先写 demo / 简单构建文件再逐步迭代**，必须自底向上逐层一次性编写最终质量代码。
@@ -83,7 +83,7 @@
      5. **真实编译验收**：一次批量跑完该模块的真实编译构建命令并解决全部报错；物理拦截 Author 写任何测试文件（`GEMINI_AUTHOR_NO_TESTS=1`）。如果缺文件或缺编译产物，直接补齐并编过（不再重复走第 2–3 步纯规划）。
    - **代码越写越多时，怎么既用上压缩表示、又不打碎 KV 缓存**：
      - 每个 Epoch 固定前缀仅注入**收敛后的 Stage 1A 全局架构与细粒度文件拓扑 + 全仓 L1 高密压缩表示 + 全部用户原话**（不再把上百个未执行里程碑的几百 KB 细则全塞进每一轮前缀），当前执行到哪个里程碑才注入该里程碑的完整 `ms.body`。
-     - 连续做完一批组件（默认每 5 个组件，或输入达到 55 万 token 时）期间，**完全不改前面的聊天前缀**，让这批组件全程吃满 80%–95% KV 缓存；每个里程碑完成后仅以零 API 成本刷新确定性 `.gemini/compressed-ir/` 镜像，**LLM 语义高密编译严格收敛到 Epoch 边界（每 5 个组件 / 最高 260 KB 单批）统一执行一次**，消除每组件零散无缓存辅助调用，然后开一轮干净的新会话继续下一批。
+     - 连续做完一批组件（默认每 12 个组件，或输入达到 55 万 token 时，以先到为准）期间，**完全不改前面的聊天前缀**，让这批组件全程吃满 80%–95% KV 缓存（避免 316K 远未达阈值就过早重置造成大量冷启动）；每个里程碑完成后仅以零 API 成本刷新确定性 `.gemini/compressed-ir/` 镜像，**LLM 语义高密编译严格收敛到 Epoch 边界（每 12 个组件 / 最高 260 KB 单批）统一执行一次**，消除每组件零散无缓存辅助调用，然后开一轮干净的新会话继续下一批。
 4. **阶段 3 — 剥离上下文的 BEFORE/AFTER 对比 Review（Turn #28）**
    - **给它什么**：彻底剥离阶段 2 的全部聊天记录，只同时提供 4 份东西：`用户完整需求` + `阶段 1 规约` + `修改前的仓库压缩表示（BEFORE）` + `修改后的仓库压缩表示（AFTER）`。
    - **做什么**：逐项对照，找出所有不满足要求的内容，给出明确 `PASS`/`FAIL` 结论（若 `FAIL` 绝不静默标通过跳过）。

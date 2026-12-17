@@ -232,6 +232,15 @@ interface CleanRoomResult {
   text: string;
   thought: string;
   modelParts: Part[];
+  /**
+   * Exact append-only user/model turns actually executed and cached by the server
+   * during this call (including any mid-stream continuation turns, with each
+   * thoughtSignature strictly bound to the exact model turn that produced it).
+   * Callers maintaining multi-turn KV-cached sessions MUST append `...committedTurns`
+   * instead of synthesizing a collapsed single turn, or Gemini's implicit KV cache
+   * prefix and thoughtSignature chain will break on the next turn.
+   */
+  committedTurns: Content[];
   durationMs: number;
   finishReason: string | null;
   promptTokens: number;
@@ -270,6 +279,8 @@ async function cleanRoomStreamCall(opts: {
   let lastCachedTokens = 0;
   let totalCandidatesTokens = 0;
   let finishReason: string | null = null;
+  let contTurns: Content[] = [];
+  let committedTurns: Content[] = [];
 
   for (let attempt = 0; attempt <= maxCont; attempt++) {
     const isCont = attempt > 0;
@@ -281,15 +292,10 @@ async function cleanRoomStreamCall(opts: {
       : new AbortController();
 
     const prefixTurns: Content[] = opts.priorTurns ?? [];
-    const contModelPart: Part = lastThoughtSig
-      ? ({ text: fullText, thoughtSignature: lastThoughtSig } as Part)
-      : { text: fullText };
-    const contents: Content[] = isCont
-      ? fullText.length > 0
+    const sentSuffixTurns: Content[] = isCont
+      ? fullText.length > 0 && contTurns.length > 0
         ? [
-            ...prefixTurns,
-            { role: 'user', parts: [{ text: opts.userPrompt }] },
-            { role: 'model', parts: [contModelPart] },
+            ...contTurns,
             {
               role: 'user',
               parts: [
@@ -300,7 +306,6 @@ async function cleanRoomStreamCall(opts: {
             },
           ]
         : [
-            ...prefixTurns,
             {
               role: 'user',
               parts: [
@@ -310,7 +315,8 @@ async function cleanRoomStreamCall(opts: {
               ],
             },
           ]
-      : [...prefixTurns, { role: 'user', parts: [{ text: opts.userPrompt }] }];
+      : [{ role: 'user', parts: [{ text: opts.userPrompt }] }];
+    const contents: Content[] = [...prefixTurns, ...sentSuffixTurns];
 
     const reqKB = (
       Buffer.byteLength(
@@ -333,6 +339,7 @@ async function cleanRoomStreamCall(opts: {
 
     let text = '';
     let thought = '';
+    let attemptThoughtSig: string | undefined;
     let usage: Record<string, number> = {};
     finishReason = null;
     let chunks = 0;
@@ -372,6 +379,7 @@ async function cleanRoomStreamCall(opts: {
           for (const p of c.content?.parts || []) {
             const sig = (p as { thoughtSignature?: string }).thoughtSignature;
             if (typeof sig === 'string' && sig.length > 0) {
+              attemptThoughtSig = sig;
               lastThoughtSig = sig;
             }
             if (typeof p.text === 'string') {
@@ -471,7 +479,17 @@ async function cleanRoomStreamCall(opts: {
     if (opts.steer) opts.steer.emit('stage', doneMsg);
     else process.stderr.write(`${doneMsg}\n`);
 
-    if (!streamError && finishReason === 'STOP' && fullText.trim().length > 0) break;
+    if (text.length > 0) {
+      const attemptModelPart: Part = attemptThoughtSig
+        ? ({ text, thoughtSignature: attemptThoughtSig } as Part)
+        : { text };
+      contTurns = [...sentSuffixTurns, { role: 'model', parts: [attemptModelPart] }];
+    }
+
+    if (!streamError && finishReason === 'STOP' && fullText.trim().length > 0) {
+      committedTurns = contTurns;
+      break;
+    }
     const backoffMs = streamError ? Math.min(15_000, 3_000 * (attempt + 1)) : 0;
     const contMsg = `[AutoPipeline:${subStage}] Incomplete stream (finish=${finishReason}, textChars=${fullText.length}, thoughtChars=${fullThought.length}) -> launching seamless continuation (${attempt + 1}/${maxCont})${backoffMs > 0 ? ` after ${backoffMs / 1000}s backoff` : ''}...`;
     if (opts.steer) opts.steer.emit('info', contMsg);
@@ -517,6 +535,13 @@ async function cleanRoomStreamCall(opts: {
     text: fullText,
     thought: fullThought,
     modelParts,
+    committedTurns:
+      committedTurns.length > 0
+        ? committedTurns
+        : [
+            { role: 'user', parts: [{ text: opts.userPrompt }] },
+            { role: 'model', parts: modelParts },
+          ],
     durationMs: totalDurationMs,
     finishReason,
     promptTokens: lastPromptTokens,
@@ -1646,9 +1671,9 @@ export async function runAutonomousPipeline(
               readablePath: path.join(readableDir, `00-stage1a-r${rLabel}-audit.md`),
             });
 
-            // Append this turn verbatim (INCLUDING thoughtSignature!) to preserve exact immutable KV prefix for the next round!
-            auditTurns.push({ role: 'user', parts: [{ text: currentAuditPrompt }] });
-            auditTurns.push({ role: 'model', parts: auditRes.modelParts });
+            // Append the EXACT server-executed turns (including any -contN turns and per-turn
+            // thoughtSignatures) to preserve 100% bit-for-bit KV prefix continuity for the next round!
+            auditTurns.push(...auditRes.committedTurns);
 
             const convergedMatch = auditRes.text.match(
               /ARCHITECTURE_CONVERGED:\s*(YES|NO)/i,
@@ -1951,9 +1976,9 @@ export async function runAutonomousPipeline(
                       `Stage-1B turn ${turnStageName} produced 0 valid <<<MILESTONE>>> blocks.`,
                     );
                   }
-                  // Append verbatim user + model (with thoughtSignature!) to keep contents[0] 100% immutable!
-                  stage1bTurns.push({ role: 'user', parts: [{ text: userPromptForTurn }] });
-                  stage1bTurns.push({ role: 'model', parts: s1b.modelParts });
+                  // Append the EXACT server-executed turns (including any -contN turns and per-turn
+                  // thoughtSignatures) so contents[0..N] stays 100% bit-for-bit immutable for KV cache!
+                  stage1bTurns.push(...s1b.committedTurns);
                   stage1bLastPromptTokens = s1b.promptTokens;
                   turnOutputs.push(s1b.text);
                   batchStartMilestoneIdx += parsedTurn.length;
@@ -2063,7 +2088,7 @@ export async function runAutonomousPipeline(
     let milestonesInCurrentEpoch = 0;
     const EPOCH_MAX_MILESTONES = Math.max(
       2,
-      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '5') || 5,
+      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '12') || 12,
     );
     const EPOCH_PROMPT_TOKEN_THRESHOLD = 550_000;
 

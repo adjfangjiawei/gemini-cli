@@ -430,6 +430,7 @@ export async function runNonInteractive(
       const MAX_STREAM_DROP_RECOVERIES = 8;
       const flushedAcrossRecoveries: string[] = [];
       let partialDeepThinkText = '';
+      let queryCommittedInPass = false;
       let invalidStreamError: string | undefined;
       let fatalLoopOrLimitError: string | undefined;
       const warnings: string[] = [];
@@ -709,7 +710,7 @@ export async function runNonInteractive(
           streamDropRecoveries < MAX_STREAM_DROP_RECOVERIES
         ) {
           streamDropRecoveries++;
-          const historyIsEmpty = geminiClient.getHistory().length === 0;
+          const needReattachQuery = !queryCommittedInPass;
           if (!inExecutionPhase) {
             if (turnReadableText.trim().length > 0) {
               partialDeepThinkText = partialDeepThinkText
@@ -717,7 +718,7 @@ export async function runNonInteractive(
                 : turnReadableText.trim();
             }
             process.stderr.write(
-              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialDeepThinkText.length} streamed chars (historyEmpty=${historyIsEmpty}).\n`,
+              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialDeepThinkText.length} streamed chars (reattachQuery=${needReattachQuery}).\n`,
             );
             const resumePlanMsg = [
               `[STREAM DROP RECOVERY ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES} — DEEP-THINK PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases}]`,
@@ -727,7 +728,7 @@ export async function runNonInteractive(
                 : `No visible blueprint text arrived before the drop. DO NOT call any tools (all context is already above). Immediately emit your COMPLETE Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text RIGHT NOW (still do NOT write code files yet).`,
             ].join('\n');
             invalidStreamError = undefined;
-            const recoveryParts: Part[] = historyIsEmpty
+            const recoveryParts: Part[] = needReattachQuery
               ? [...query, { text: `\n\n${resumePlanMsg}` }]
               : [{ text: resumePlanMsg }];
             currentMessages = [{ role: 'user', parts: recoveryParts }];
@@ -769,11 +770,15 @@ export async function runNonInteractive(
             .filter(Boolean)
             .join('\n');
           invalidStreamError = undefined;
-          const execRecoveryParts: Part[] = historyIsEmpty
+          const execRecoveryParts: Part[] = needReattachQuery
             ? [...query, { text: `\n\n${resumeMsg}` }]
             : [{ text: resumeMsg }];
           currentMessages = [{ role: 'user', parts: execRecoveryParts }];
           continue;
+        }
+
+        if (!invalidStreamError) {
+          queryCommittedInPass = true;
         }
 
         if (toolCallRequests.length > 0) {

@@ -716,7 +716,12 @@ function probeEnvironmentFacts(rootDir: string): string {
         ],
         { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'] },
       ).trim();
-      if (wslProbe) lines.push('WSL2 Toolchains:\n' + wslProbe);
+      if (wslProbe) {
+        lines.push('WSL2 Toolchains:\n' + wslProbe);
+        lines.push(
+          `WSL2 Shell Rule (Windows Host): Your shell tool runs on win32 PowerShell. To invoke WSL2 clang++/cmake/ninja/python3, ALWAYS wrap commands as: wsl -e bash -lc "cd ${wslRoot} && <command>"`,
+        );
+      }
     } catch {
       // ignore
     }
@@ -1067,7 +1072,9 @@ export async function runAutonomousPipeline(
         `4. **REAL BUILD GATE**: Compile this layer's real target(s) with the local compiler and resolve all errors before finishing this milestone.`,
       ].join('\n');
 
-      const filesBeforeMs = (await listWorkspaceSourceFiles(rootDir)).length;
+      const filesBeforeSet = new Set(
+        (await listWorkspaceSourceFiles(rootDir)).map((p) => p.replaceAll('\\', '/')),
+      );
       await runAuthorPass(`milestone-${ms.id}`, authorPrompt);
 
       // If user sent an Alt+M immediate steer during this milestone, run a targeted course-correction pass!
@@ -1079,11 +1086,102 @@ export async function runAutonomousPipeline(
         );
       }
 
-      // Deterministic Milestone Completion Gate: refuse to mark milestone complete if zero real files were produced!
-      const filesAfterMs = (await listWorkspaceSourceFiles(rootDir)).length;
-      if (filesAfterMs === 0 || (idx === 0 && filesAfterMs <= filesBeforeMs + 1)) {
+      // Deterministic Milestone Completion Gate:
+      // 1. Verify expected source files named in ms.body actually exist on disk.
+      // 2. Verify every CMake --target <name> specified in ms.body actually produced its compiled artifact in build/.
+      // 3. If anything is missing, run up to 2 automatic remediation passes instead of silently advancing!
+      const checkMilestoneGate = async (): Promise<{ ok: boolean; reasons: string[] }> => {
+        const reasons: string[] = [];
+        const currentFiles = (await listWorkspaceSourceFiles(rootDir)).map((p) =>
+          p.replaceAll('\\', '/'),
+        );
+        const basenames = new Set(currentFiles.map((p) => path.posix.basename(p)));
+
+        if (currentFiles.length === 0) {
+          reasons.push('Workspace has 0 source files.');
+        } else if (idx === 0 && currentFiles.length <= filesBeforeSet.size + 1) {
+          reasons.push(
+            `Only ${currentFiles.length - filesBeforeSet.size} new file(s) created in M1 (expected complete bottom-up layer).`,
+          );
+        }
+
+        // Check code-named source filenames referenced in milestone body (e.g. `status.h`, `types.cpp`)
+        const expectedNames = new Set<string>();
+        const fileTokenRe = /`([A-Za-z0-9_.-]+\.(?:h|hpp|hh|c|cc|cpp|cxx|rs|go|ts|py|lua))`/g;
+        let fm: RegExpExecArray | null;
+        while ((fm = fileTokenRe.exec(ms.body)) !== null) {
+          expectedNames.add(fm[1]);
+        }
+        const missingNames = [...expectedNames].filter((n) => !basenames.has(n));
+        if (missingNames.length > 0) {
+          reasons.push(
+            `Missing ${missingNames.length}/${expectedNames.size} milestone source file(s): ${missingNames.join(', ')}`,
+          );
+        }
+
+        // Check CMake build artifacts for any `--target <name>` declared in ms.body
+        const targetRe = /--target\s+([A-Za-z0-9_.-]+)/g;
+        const requiredTargets = new Set<string>();
+        let tm: RegExpExecArray | null;
+        while ((tm = targetRe.exec(ms.body)) !== null) {
+          requiredTargets.add(tm[1]);
+        }
+        if (requiredTargets.size > 0) {
+          const buildDir = path.join(rootDir, 'build');
+          const builtFiles = fsSync.existsSync(buildDir)
+            ? glob.sync('**/*', { cwd: buildDir, nodir: true })
+            : [];
+          const builtBasenames = new Set(
+            builtFiles.map((b) => path.posix.basename(b.replaceAll('\\', '/'))),
+          );
+          const missingTargets = [...requiredTargets].filter(
+            (t) =>
+              !builtBasenames.has(`lib${t}.a`) &&
+              !builtBasenames.has(`${t}.a`) &&
+              !builtBasenames.has(`${t}.lib`) &&
+              !builtBasenames.has(t) &&
+              !builtBasenames.has(`${t}.exe`),
+          );
+          if (missingTargets.length > 0) {
+            reasons.push(
+              `Missing compiled build artifact(s) under build/ for target(s): ${missingTargets.join(', ')}`,
+            );
+          }
+        }
+
+        return { ok: reasons.length === 0, reasons };
+      };
+
+      let gate = await checkMilestoneGate();
+      for (let retry = 1; !gate.ok && retry <= 2; retry++) {
+        steer.emit(
+          'info',
+          `[AutoPipeline:stage2:${ms.id}] Completion gate failed (${gate.reasons.join(' | ')}); launching remediation pass ${retry}/2...`,
+        );
+        const curRetrySnap = await buildCompressedWorkspaceSnapshot(
+          rootDir,
+          `INCOMPLETE_STATE_${ms.id}_RETRY${retry}`,
+          350_000,
+        );
+        const remediationPrompt = [
+          `<preloaded_context>`,
+          `## ENVIRONMENT FACTS\n${envFacts}`,
+          `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
+          `## CURRENT WORKSPACE FILES (${curRetrySnap.fileCount} files, ${curRetrySnap.totalLines} LOC)\n${curRetrySnap.text}`,
+          `</preloaded_context>`,
+          ``,
+          `# MILESTONE ${ms.id} INCOMPLETE — MANDATORY REMEDIATION PASS (${retry}/2)`,
+          `The deterministic completion gate blocked advancing past ${ms.id} for these EXACT reasons:`,
+          ...gate.reasons.map((r) => `- ${r}`),
+          ``,
+          `Complete EVERY missing file for ${ms.id} right now via \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (do NOT re-emit already completed files unless fixing a compile error), then compile the required target(s) using the local compiler (on Windows host use \`wsl -e bash -lc "cd <wsl_root> && ..."\`) until all artifacts exist under \`build/\` with ZERO errors.`,
+        ].join('\n');
+        await runAuthorPass(`milestone-${ms.id}-remediate-${retry}`, remediationPrompt);
+        gate = await checkMilestoneGate();
+      }
+      if (!gate.ok) {
         throw new Error(
-          `Milestone ${ms.id} failed completion gate: workspace only has ${filesAfterMs} source file(s) after execution (expected full bottom-up layer implementation).`,
+          `Milestone ${ms.id} failed deterministic completion gate after remediation: ${gate.reasons.join(' | ')}`,
         );
       }
 

@@ -382,6 +382,7 @@ export async function runNonInteractive(
       const MAX_STREAM_DROP_RECOVERIES = 4;
       const flushedAcrossRecoveries: string[] = [];
       let invalidStreamError: string | undefined;
+      let fatalLoopOrLimitError: string | undefined;
       const warnings: string[] = [];
       while (true) {
         turnCount++;
@@ -456,17 +457,21 @@ export async function runNonInteractive(
             toolCallRequests.push(event.value);
           } else if (event.type === GeminiEventType.LoopDetected) {
             const message = 'Loop detected, stopping execution';
+            process.stderr.write(`[FATAL] ${message}\n`);
+            fatalLoopOrLimitError = message;
             if (streamFormatter) {
               streamFormatter.emitEvent({
                 type: JsonStreamEventType.ERROR,
                 timestamp: new Date().toISOString(),
-                severity: 'warning',
+                severity: 'error',
                 message,
               });
             }
             warnings.push(message);
           } else if (event.type === GeminiEventType.MaxSessionTurns) {
             const message = 'Maximum session turns exceeded';
+            process.stderr.write(`[FATAL] ${message}\n`);
+            fatalLoopOrLimitError = message;
             if (streamFormatter) {
               streamFormatter.emitEvent({
                 type: JsonStreamEventType.ERROR,
@@ -829,6 +834,7 @@ export async function runNonInteractive(
           }
         } else if (
           !invalidStreamError &&
+          !fatalLoopOrLimitError &&
           inExecutionPhase &&
           (streamMat.hasUnclosedBlock ||
             streamMat.written.length > 0 ||
@@ -860,6 +866,11 @@ export async function runNonInteractive(
         } else {
           if (originalThinkingLevel !== undefined) {
             process.env['GEMINI_THINKING_LEVEL'] = originalThinkingLevel;
+          }
+          if (fatalLoopOrLimitError) {
+            throw new Error(
+              `Non-interactive turn aborted: ${fatalLoopOrLimitError}`,
+            );
           }
           if (invalidStreamError) {
             throw new Error(

@@ -146,6 +146,8 @@ export class LoopDetectionService {
   private detectedCount = 0;
   private lastLoopDetail?: string;
   private inCodeBlock = false;
+  private inWriteFileBlock = false;
+  private writeFenceTail = '';
 
   private lastLoopType?: LoopType;
   // LLM loop track tracking
@@ -205,6 +207,8 @@ export class LoopDetectionService {
         // content chanting only happens in one single stream, reset if there
         // is a tool call in between
         this.resetContentTracking();
+        this.inWriteFileBlock = false;
+        this.writeFenceTail = '';
         isLoop = this.checkToolCallLoop(event.value);
         if (isLoop) {
           detail = `Repeated tool call: ${event.value.name} with arguments ${JSON.stringify(event.value.args)}`;
@@ -364,6 +368,36 @@ export class LoopDetectionService {
    *    as repetitive code structures are common and not necessarily loops.
    */
   private checkContentLoop(content: string): boolean {
+    // Track streaming file-emission fences (<<<WRITE_FILE: ...>>> .. <<<END_WRITE_FILE: ...>>>,
+    // <<<VERIFY_FILE_START: ...>>> .. <<<VERIFY_FILE_END: ...>>>, <<<DENSE_FILE: ...>>> .. <<<END_DENSE_FILE: ...>>>)
+    // just like markdown ``` code fences so repetitive C++/code syntax inside streamed files
+    // NEVER triggers false-positive content-chanting loop aborts!
+    const wasInWriteFile = this.inWriteFileBlock;
+    const scanWindow = this.writeFenceTail + content;
+    const fenceRe =
+      /<<<(WRITE_FILE|END_WRITE_FILE|VERIFY_FILE_START|VERIFY_FILE_END|DENSE_FILE|END_DENSE_FILE):/g;
+    let fenceMatch: RegExpExecArray | null;
+    let sawWriteFence = false;
+    while ((fenceMatch = fenceRe.exec(scanWindow)) !== null) {
+      // Only react to matches that end inside the newly arrived content slice
+      if (fenceMatch.index + fenceMatch[0].length <= this.writeFenceTail.length) {
+        continue;
+      }
+      sawWriteFence = true;
+      const tag = fenceMatch[1];
+      this.inWriteFileBlock =
+        tag === 'WRITE_FILE' ||
+        tag === 'VERIFY_FILE_START' ||
+        tag === 'DENSE_FILE';
+    }
+    this.writeFenceTail = scanWindow.slice(-48);
+    if (sawWriteFence) {
+      this.resetContentTracking();
+    }
+    if (wasInWriteFile || this.inWriteFileBlock) {
+      return false;
+    }
+
     // Different content elements can often contain repetitive syntax that is not indicative of a loop.
     // To avoid false positives, we detect when we encounter different content types and
     // reset tracking to avoid analyzing content that spans across different element boundaries.
@@ -750,6 +784,9 @@ export class LoopDetectionService {
     this.userPrompt = userPrompt ?? '';
     this.resetToolCallCount();
     this.resetContentTracking();
+    this.inCodeBlock = false;
+    this.inWriteFileBlock = false;
+    this.writeFenceTail = '';
     this.resetLlmCheckTracking();
     this.loopDetected = false;
     this.detectedCount = 0;

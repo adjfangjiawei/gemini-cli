@@ -389,7 +389,7 @@ const REPO_MAP_SCHEMA: Record<string, unknown> = {
     include_deps: {
       type: 'boolean',
       description:
-        'Extract #include / require / load_local / import dependency edges (default true).',
+        'Extract #include / require / import dependency edges (default true).',
     },
     extensions: {
       type: 'array',

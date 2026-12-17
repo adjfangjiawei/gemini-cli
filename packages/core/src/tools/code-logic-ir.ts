@@ -580,8 +580,7 @@ function compileFileToLogicIr(
 }
 
 /**
- * Extracts a 1-line structural summary for homogeneous sibling `port.yaml` files
- * (e.g., 175 sibling atom manifests inside `ports/curl/` or `ports/skia--google/`).
+ * Extracts a 1-line structural summary for homogeneous sibling YAML manifests.
  */
 function summarizePortYamlRow(relPath: string, raw: string): string {
   const getScalar = (key: string): string => {
@@ -776,7 +775,7 @@ class CodeLogicIrToolInvocation extends BaseToolInvocation<
       }
     }
 
-    // Group 1: Detect exact identical sibling files (e.g. 175 identical port.lua files)
+    // Group 1: Detect exact identical sibling files
     const bySha = new Map<string, LoadedItem[]>();
     for (const item of items) {
       const list = bySha.get(item.sha) ?? [];
@@ -890,7 +889,7 @@ const CODE_LOGIC_IR_SCHEMA: Record<string, unknown> = {
     globs: {
       type: 'array',
       description:
-        'Glob patterns relative to workspace root (e.g. ["ports/curl/**", "docs/**"]).',
+        'Glob patterns relative to workspace root (e.g. ["src/**", "docs/**"]).',
       items: { type: 'string' },
     },
     detail: {
@@ -902,7 +901,7 @@ const CODE_LOGIC_IR_SCHEMA: Record<string, unknown> = {
     fold_sibling_manifests: {
       type: 'boolean',
       description:
-        'Fold large (>10) homogeneous sibling port.yaml families into 2 full exemplars + compact 1-line delta rows (default true).',
+        'Fold large (>10) homogeneous sibling manifest families into 2 full exemplars + compact 1-line delta rows (default true).',
     },
     max_files: {
       type: 'integer',

@@ -215,13 +215,13 @@ const READ_CONTEXT_BUNDLE_SCHEMA: Record<string, unknown> = {
     globs: {
       type: 'array',
       description:
-        'Glob patterns relative to workspace root (e.g. ["ports/zlib--madler/**/*", "docs/*.md"]).',
+        'Glob patterns relative to workspace root (e.g. ["src/**/*", "docs/*.md"]).',
       items: { type: 'string' },
     },
     follow_deps_depth: {
       type: 'integer',
       description:
-        'Depth to auto-resolve local #include/require/load_local/import edges (0-3, default 1).',
+        'Depth to auto-resolve local #include/require/import edges (0-3, default 1).',
     },
     max_files: {
       type: 'integer',

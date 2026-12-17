@@ -962,21 +962,21 @@ export async function runAutonomousPipeline(
         '1. Exact System Architecture, Module/Directory Topology, Permanent Modular Build System, and Public API/Protocol Contracts.',
         '2. **STRICT BOTTOM-UP FINAL-QUALITY CONSTRUCTION (ZERO DEMO-FIRST PROTOTYPING!):**',
         '   - NEVER design a "demo / toy prototype first, then rewrite iteratively" workflow!',
-        '   - NEVER schedule a throwaway `main.cpp` or temporary single-target `CMakeLists.txt` in early milestones just to produce a fake early executable!',
-        '   - Instead, decompose the project into a **Strict Bottom-Up Layered Library DAG**:',
-        '     * Each subsystem owns its OWN permanent, final-quality build definition (e.g. `src/<subsys>/CMakeLists.txt` defining its real static library target `add_library(<lib> STATIC ...)`) wired via modular `add_subdirectory(...)` from the root `CMakeLists.txt`.',
-        '     * Every bottom-up Milestone writes ONLY permanent, final-quality headers & `.cpp` implementations for that dependency layer and compiles its **own real library target(s)** (`cmake --build build --target <lib_target>`) with ZERO stubs and ZERO rewriting of earlier layers!',
-        '     * The top-level final executable/CLI binary is built ONLY in the final top Milestone once every lower library layer is 100% finalized.',
+        '   - NEVER schedule a throwaway entry point or temporary simplified build file in early milestones just to produce a fake early demo!',
+        '   - Instead, decompose the project into a **Strict Bottom-Up Layered Module DAG**:',
+        '     * Each subsystem owns its OWN permanent, final-quality build/package definition wired cleanly into the project root build system.',
+        '     * Every bottom-up Milestone writes ONLY permanent, final-quality source files for that dependency layer and builds/verifies its **own real module/library target(s)** with ZERO stubs and ZERO rewriting of earlier layers!',
+        '     * The top-level final executable/application entry point is assembled ONLY in the final top Milestone once every lower layer is 100% finalized.',
         '3. Complete Formal Invariants (`I1..Ik`) and Forbidden Anti-Patterns (`P1..Pm`), each mathematically falsifiable.',
         '4. External Formal Verification Requirements (Positive Proof Gates `V1..Vq` + Mandatory Negative Counterexample/Mutation Proofs `N1..Nr`).',
         '5. Concrete Strict Bottom-Up Milestone Schedule wrapped strictly as:',
         '   <<<MILESTONE: M1 | Short Title>>>',
-        '   - Exact permanent files/libraries to implement in this bottom-up layer (keep each milestone focused on ONE cohesive subsystem or sub-layer of ~4–10 files so EVERY file gets full industrial depth instead of being compressed!).',
-        '   - Exact public interfaces, data structures, and algorithms.',
-        '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every arithmetic/size overflow guard, concurrency/latch race, partial-I/O/crash/corruption path, degenerate/NULL/NaN/empty input, and memory-limit/spill boundary that MUST be handled in code.',
-        '   - Exact library-target compilation gate command (if running on Windows host targeting WSL2, wrap with `wsl -e bash -lc "cd <wsl_root> && ..."`).',
+        '   - Exact permanent files/modules to implement in this bottom-up layer (keep each milestone focused on ONE cohesive subsystem or sub-layer of ~4–10 files so EVERY file gets full production depth instead of being compressed!).',
+        '   - Exact public interfaces, data structures, and behavioral contracts.',
+        '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every domain-relevant boundary condition, failure/error path, resource/capacity limit, concurrency/state hazard, and degenerate input that MUST be rigorously handled in code.',
+        '   - Exact module/target build verification command (using the probed local toolchain environment).',
         '   <<<END_MILESTONE>>>',
-        '   **ADAPTIVE GRANULARITY RULE (ANTI-SHALLOW-COMPRESSION):** NEVER cram 2–3 complex subsystems (18–25+ files) into one milestone—that forces shallow 350-line textbook sketches and triggers stream timeouts! For small tasks emit 1 milestone; for medium projects emit 4–8; for large multi-subsystem systems (e.g., 10–15+ subsystems) emit **12–24 strict bottom-up milestones** (1 cohesive library target or sub-module per milestone, ~4–10 files each) so EVERY single module achieves maximum algorithmic density and exhaustive edge-case depth with ZERO stubs/TODOs/demo code.',
+        '   **ADAPTIVE GRANULARITY RULE (ANTI-LAZINESS / ANTI-SHALLOW-COMPRESSION):** NEVER cram multiple complex subsystems (18–25+ files) into one milestone—that forces shallow textbook sketches and truncated outputs! For small tasks emit 1 milestone; for medium projects emit 4–8; for large multi-subsystem projects emit **12–24 strict bottom-up milestones** (1 cohesive subsystem or sub-module per milestone, ~4–10 files each) so EVERY single module achieves real industrial depth and exhaustive edge-case completeness with ZERO stubs/TODOs/demo shortcuts.',
         '6. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
       ].join('\n');
 
@@ -1063,11 +1063,11 @@ export async function runAutonomousPipeline(
 
     const authorRulesBlock = [
       `## MANDATORY AUTHOR EXECUTION RULES`,
-      `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets (\`add_library\` / \`add_subdirectory\`) from the bottom up. NEVER write a throwaway demo \`main.cpp\` or toy temporary \`CMakeLists.txt\` just to iterate later—each layer compiles its own real permanent library target cleanly and NEVER rewrites finished lower layers!`,
-      `2. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (each completed file is flushed to disk LIVE during streaming with zero timeout loss!), then run your library/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
+      `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets from the bottom up. NEVER write a throwaway demo entry point or temporary simplified build file just to iterate later—each layer builds its own real permanent target cleanly and NEVER rewrites finished lower layers!`,
+      `2. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (each completed file is flushed to disk LIVE during streaming with zero timeout loss!), then run your module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
       `3. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
-      `4. **HIGH LOGIC DENSITY & EXHAUSTIVE EDGE-CASE DEPTH (NO SHALLOW SKETCHES, NO BOILERPLATE PADDING)**: Every file MUST be high-information-density, battle-hardened systems code. Collapse repetitive enum-to-string/dispatch switches, copy-pasted 1-line factory methods, and overload/wrapper bloat into compact X-macros or data-driven \`constexpr\` tables—at least 80% of every \`.cpp\` file MUST be real algorithmic/protocol logic, data-structure mechanics, and edge-case handling (never low-density mechanical template padding!). Implement EVERY algorithm at full production depth and explicitly handle EVERY boundary condition in this milestone's \`E1..Ek\` checklist (integer/size overflow guards, oversize bypass & cache-line padding, exception/RAII safety on partial failure, partial I/O / \`EINTR\` / torn-write / corruption rejection, fine-grained concurrency races, degenerate/NULL/NaN/Inf/empty inputs, and disk-spill limits). Never cut corners or emit simplified happy-path approximations.`,
-      `5. **REAL BUILD GATE**: Compile this layer's real target(s) with the local compiler and resolve all errors before finishing this milestone.`,
+      `4. **HIGH LOGIC DENSITY & ZERO LAZINESS (NO SHALLOW SKETCHES, NO BOILERPLATE PADDING)**: Every file MUST be high-information-density, production-hardened engineering code. Eliminate repetitive boilerplate (sprawling copy-pasted dispatch ladders, redundant trivial wrappers, mechanical padding) using compact idiomatic abstractions so the overwhelming majority of every implementation file is real domain/algorithmic logic, invariant enforcement, and thorough edge-case handling. Implement EVERY algorithm and protocol at full production depth and explicitly satisfy EVERY boundary condition in this milestone's \`E1..Ek\` checklist—never cut corners, simplify away hard cases, or ship happy-path textbook approximations.`,
+      `5. **REAL BUILD GATE**: Build/verify this layer's real target(s) with the local toolchain and resolve all errors before finishing this milestone.`,
     ].join('\n');
 
     for (let idx = 0; idx < state.milestones.length; idx++) {
@@ -1265,8 +1265,8 @@ export async function runAutonomousPipeline(
         const stage3System = [
           'You are Stage-3 Clean-Room Adversarial Code Reviewer.',
           'ALL prior author chat history has been stripped. You see ONLY User Requirements, Stage-1 Formal Spec, BEFORE Compressed Logic IR, and AFTER Compressed Logic IR.',
-          'Adversarially audit EVERY subsystem for: (1) missing requirements or broken invariants (I1..Ik), (2) stubs/TODOs/placeholders, (3) **shallow happy-path "textbook sketch" simplifications or low-density boilerplate padding** that omit real systems depth, and (4) **unhandled boundary/edge cases** (integer/size overflow, alignment/memory errors, partial I/O, corruption, concurrency races, crash-during-recovery, 3-valued NULL/IEEE-754/protocol corner cases).',
-          'Any shallow implementation or missing boundary guard is a MANDATORY defect requiring FAIL.',
+          'Adversarially audit EVERY subsystem for: (1) missing requirements or broken invariants (I1..Ik), (2) stubs/TODOs/placeholders, (3) **shallow happy-path "textbook sketch" simplifications, lazy shortcuts, or low-density boilerplate padding** that evade real engineering complexity, and (4) **unhandled boundary conditions, failure modes, resource/concurrency hazards, or edge cases (`E1..Ek`)** inherent to the specification.',
+          'Any lazy shortcut, shallow implementation, or missing boundary guard is a MANDATORY defect requiring FAIL.',
           'End with an explicit final line: `REVIEW_VERDICT: PASS` or `REVIEW_VERDICT: FAIL`.',
         ].join('\n');
 

@@ -429,6 +429,7 @@ export async function runNonInteractive(
       let streamDropRecoveries = 0;
       const MAX_STREAM_DROP_RECOVERIES = 8;
       const flushedAcrossRecoveries: string[] = [];
+      let partialDeepThinkText = '';
       let invalidStreamError: string | undefined;
       let fatalLoopOrLimitError: string | undefined;
       const warnings: string[] = [];
@@ -708,20 +709,28 @@ export async function runNonInteractive(
           streamDropRecoveries < MAX_STREAM_DROP_RECOVERIES
         ) {
           streamDropRecoveries++;
+          const historyIsEmpty = geminiClient.getHistory().length === 0;
           if (!inExecutionPhase) {
-            const partialPlan = turnReadableText.trim();
+            if (turnReadableText.trim().length > 0) {
+              partialDeepThinkText = partialDeepThinkText
+                ? `${partialDeepThinkText}\n${turnReadableText.trim()}`
+                : turnReadableText.trim();
+            }
             process.stderr.write(
-              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialPlan.length} streamed chars.\n`,
+              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialDeepThinkText.length} streamed chars (historyEmpty=${historyIsEmpty}).\n`,
             );
             const resumePlanMsg = [
               `[STREAM DROP RECOVERY ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES} — DEEP-THINK PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases}]`,
               `A transient upstream network/502 error interrupted your previous stream mid-blueprint.`,
-              partialPlan.length > 0
-                ? `The portion of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} Markdown blueprint already emitted before the drop is preserved verbatim below:\n\n<<<ALREADY_EMITTED_BLUEPRINT>>>\n${partialPlan}\n<<<END_ALREADY_EMITTED_BLUEPRINT>>>\n\nDo NOT repeat the text above. Immediately continue verbatim from the exact cutoff point and complete the remainder of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint (still do NOT write code files yet; you MUST output the remaining blueprint as visible Markdown text).`
-                : `No visible blueprint text arrived before the drop. Immediately emit your COMPLETE Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text RIGHT NOW (still do NOT write code files yet).`,
+              partialDeepThinkText.length > 0
+                ? `The portion of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} Markdown blueprint already emitted before the drop is preserved verbatim below:\n\n<<<ALREADY_EMITTED_BLUEPRINT>>>\n${partialDeepThinkText}\n<<<END_ALREADY_EMITTED_BLUEPRINT>>>\n\nDo NOT repeat the text above and DO NOT call any tools (all context is already above). Immediately continue verbatim from the exact cutoff point and complete the remainder of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text (still do NOT write code files yet).`
+                : `No visible blueprint text arrived before the drop. DO NOT call any tools (all context is already above). Immediately emit your COMPLETE Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text RIGHT NOW (still do NOT write code files yet).`,
             ].join('\n');
             invalidStreamError = undefined;
-            currentMessages = [{ role: 'user', parts: [{ text: resumePlanMsg }] }];
+            const recoveryParts: Part[] = historyIsEmpty
+              ? [...query, { text: `\n\n${resumePlanMsg}` }]
+              : [{ text: resumePlanMsg }];
+            currentMessages = [{ role: 'user', parts: recoveryParts }];
             continue;
           }
           const alreadyDone = Array.from(new Set(flushedAcrossRecoveries));
@@ -760,7 +769,10 @@ export async function runNonInteractive(
             .filter(Boolean)
             .join('\n');
           invalidStreamError = undefined;
-          currentMessages = [{ role: 'user', parts: [{ text: resumeMsg }] }];
+          const execRecoveryParts: Part[] = historyIsEmpty
+            ? [...query, { text: `\n\n${resumeMsg}` }]
+            : [{ text: resumeMsg }];
+          currentMessages = [{ role: 'user', parts: execRecoveryParts }];
           continue;
         }
 
@@ -928,6 +940,7 @@ export async function runNonInteractive(
           currentDeepThinkPhase > 0 &&
           currentDeepThinkPhase <= totalDeepThinkPhases
         ) {
+          partialDeepThinkText = '';
           currentDeepThinkPhase++;
           if (currentDeepThinkPhase <= totalDeepThinkPhases) {
             process.stderr.write(

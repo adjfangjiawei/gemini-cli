@@ -10,6 +10,7 @@ import { estimateTokenCountSync } from '../utils/tokenCalculation.js';
 import {
   demoteRawToLogicIr,
   extractTopSymbols,
+  isSyntheticInternalUserMessage,
   kvList,
   kvPutBatch,
   normalizeRelKeyPath,
@@ -602,6 +603,31 @@ export function runDeterministicMemoryReclaim(
     }
   }
 
+  // Collect ALL human user messages from mutableStart..mutableEnd-1 VERBATIM so NOT A SINGLE
+  // conversational requirement, correction, or constraint is ever forgotten across >1M epochs!
+  const pinnedUserDirectives: string[] = [];
+  for (let i = mutableStart; i < mutableEnd; i++) {
+    const turn = history[i];
+    if (
+      turn.role !== 'user' ||
+      !turn.parts ||
+      turn.parts.some((p) => Boolean(p.functionResponse))
+    ) {
+      continue;
+    }
+    const text = turn.parts
+      .map((p) => p.text || '')
+      .join('\n')
+      .trim();
+    if (text.length > 0 && !isSyntheticInternalUserMessage(text)) {
+      const preserved =
+        text.length <= 6000
+          ? text
+          : `${text.slice(0, 4000)}\n... [full message stored verbatim at KV key: user:t${i}] ...\n${text.slice(-1500)}`;
+      pinnedUserDirectives.push(`### [User Directive @ Turn ${i} | kv=user:t${i}]\n${preserved}`);
+    }
+  }
+
   // Copy model's own latest verbatim blueprint/plan (NEVER paraphrased by another LLM!)
   let latestModelBlueprint = '';
   for (let i = mutableEnd - 1; i >= mutableStart; i--) {
@@ -638,7 +664,15 @@ export function runDeterministicMemoryReclaim(
     `Full verbatim pre-epoch history archived losslessly at KV key: ${epochKvKey}`,
     `Archived turns: ${mutableStart}..${mutableEnd - 1} (${mutableEnd - mutableStart} turns).`,
     'Original requirements and project specifications remain PINNED VERBATIM in Turn 0 above.',
+    'ALL subsequent human user messages and course-corrections are PINNED VERBATIM in Section 0 below (also mirrored at `.gemini/USER_DIRECTIVES.md`) — NEVER forget or violate ANY user directive!',
     'Retrieve ANY archived file, command output, or plan losslessly in 1 batch call via `kv_memory({ action: "get", keys: [...] })`.',
+    ...(pinnedUserDirectives.length > 0
+      ? [
+          '',
+          '## 0. Complete Verbatim User Conversation & Directives Ledger (ALL Turns — NEVER FORGET)',
+          ...pinnedUserDirectives,
+        ]
+      : []),
     '',
     '## 1. Authoritative Files Written During This Session',
     writeManifestLines.length > 0 ? writeManifestLines.join('\n') : '(none yet)',

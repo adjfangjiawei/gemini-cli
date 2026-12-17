@@ -401,6 +401,59 @@ function extractResponseText(resp: unknown): string | null {
  * shell outputs, tool payloads, model plans/blueprints) into `.gemini/context-kv/`
  * so EVERY unit of context is losslessly indexed as a KV pair BEFORE RAM overflows.
  */
+export function isSyntheticInternalUserMessage(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (
+    t.startsWith('[StreamingFileMaterializer]') ||
+    t.startsWith('[DEEP-THINK') ||
+    t.startsWith('[EXECUTION PHASE') ||
+    t.startsWith('[STREAM DROP RECOVERY') ||
+    t.startsWith('<deterministic_kv_epoch_checkpoint') ||
+    t.includes('This is the Gemini CLI') ||
+    (t.startsWith('<environment_context>') && !t.includes('<preloaded_context>')) ||
+    t.startsWith('I am currently working in')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function syncUserDirectivesLedgerFile(
+  absRoot: string,
+  index: KvIndexFile,
+): void {
+  try {
+    const kvDir = getContextKvDir(absRoot);
+    const userEntries = Object.values(index.entries)
+      .filter((e) => !e.aliasOf && e.tags.includes('user-directive'))
+      .sort((a, b) => a.turn - b.turn || a.key.localeCompare(b.key));
+    if (userEntries.length === 0) return;
+
+    const sections: string[] = [
+      '# Pinned User Conversation & Directives Ledger (Zero-Amnesia)',
+      '',
+      '> Automatically archived verbatim from every user message in this workspace. Permanently pinned across >1M KV virtual memory epochs and never summarized or discarded.',
+      '',
+    ];
+    for (const e of userEntries) {
+      const blobAbs = path.join(kvDir, e.blob);
+      if (!fs.existsSync(blobAbs)) continue;
+      const body = fs.readFileSync(blobAbs, 'utf8').trim();
+      sections.push(`## Turn ${e.turn} (\`${e.key}\`, ${e.updatedAt})`);
+      sections.push(body);
+      sections.push('');
+    }
+    const ledgerPath = path.join(absRoot, '.gemini', 'USER_DIRECTIVES.md');
+    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+    const tmp = `${ledgerPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, sections.join('\n'), 'utf8');
+    fs.renameSync(tmp, ledgerPath);
+  } catch {
+    // non-fatal ledger mirror write
+  }
+}
+
 export function syncHistoryToKvStore(
   rootDir: string | undefined,
   history: readonly Content[],
@@ -424,7 +477,9 @@ export function syncHistoryToKvStore(
       const turn = history[i];
       if (!turn.parts || turn.parts.length === 0) continue;
 
-      // 1. User prompt / Turn-0 requirements & <preloaded_context> specs
+      // 1. ALL human user messages & Turn-0 specs — ZERO minimum length threshold!
+      // Even a 5-character user constraint ("不要写demo", "禁短调用") MUST be archived
+      // verbatim and pinned so the agent NEVER forgets any conversational directive.
       if (
         turn.role === 'user' &&
         !turn.parts.some((p) => Boolean(p.functionResponse))
@@ -433,7 +488,7 @@ export function syncHistoryToKvStore(
           .map((p) => p.text || '')
           .join('\n')
           .trim();
-        if (text.length >= 120) {
+        if (text.length > 0 && !isSyntheticInternalUserMessage(text)) {
           const isSpec = i <= 2 || text.includes('<preloaded_context>');
           const key = isSpec ? `spec:turn${i}` : `user:t${i}`;
           if (!index.entries[key]) {
@@ -441,7 +496,9 @@ export function syncHistoryToKvStore(
               kind: 'spec',
               turn: i,
               summary: text.slice(0, 140).replace(/\s+/g, ' '),
-              tags: isSpec ? ['pinned', 'requirements'] : ['user'],
+              tags: isSpec
+                ? ['pinned', 'requirements', 'user-directive']
+                : ['pinned', 'user-directive'],
             });
             archivedCount++;
           }
@@ -613,6 +670,7 @@ export function syncHistoryToKvStore(
 
     if (archivedCount > 0) {
       saveKvIndex(absRoot, index);
+      syncUserDirectivesLedgerFile(absRoot, index);
     }
     syncedTurnCountByDir.set(absRoot, history.length);
     return { archivedCount, totalKeys: Object.keys(index.entries).length };

@@ -1798,11 +1798,11 @@ export async function runAutonomousPipeline(
       }
     }
 
-    // ── STAGE 5: Clean-Room Materialize & Live Formal Verification Execution ──
+    // ── STAGE 5: Clean-Room Materialize Formal Verification Code (from Stage-4 IR + Target Compressed API/Symbol Contract + Env Facts) ──
     await writeLiveStatusDashboard(
       rootDir,
       state,
-      'Stage 5: Clean-Room Formal Verification Codegen & Live Execution',
+      'Stage 5: Clean-Room Formal Verification Codegen (Stage-4 IR -> Executable Verification Code)',
       latestIrStats,
     );
     const verifyDir = path.join(state.outDir, 'formal-verify');
@@ -1811,12 +1811,17 @@ export async function runAutonomousPipeline(
     const entryPy = path.join(verifyDir, 'run_formal_verify.py');
 
     if (!fsSync.existsSync(entryPy)) {
+      afterSnap = await buildCompressedWorkspaceSnapshot(rootDir, 'AFTER');
       const stage5System = [
-        'You are Stage-5 Clean-Room Formal Verification Engineer.',
-        'Materialize 100% of the Stage-4 Compressed Formal Verification Logic IR into complete, immediately executable verification code.',
-        'Primary entry point MUST be `run_formal_verify.py` (Python 3 stdlib only; include transparent Windows->WSL2 bootstrap if binaries live in WSL2).',
+        'You are Stage-5 Clean-Room Formal Verification Code Generator.',
+        'ALL prior development chat history has been stripped. You are given THREE exact inputs:',
+        '  1. Stage-4 Compressed Formal Verification Specification (all positive proofs V1..Vk and negative counterexample/mutation proofs N1..Nm to implement 1:1);',
+        '  2. Target Codebase Compressed Representation (exact file paths, public header/module signatures, namespaces, symbols, error codes, build targets, and CLI syntax so you NEVER guess interfaces);',
+        '  3. Probed Local Environment & Built Outputs (exact compiler/toolchain paths, built libraries/binaries under build/, and VERIFY_OUT_DIR).',
+        'Materialize 100% of the Stage-4 specification into complete, immediately executable verification code strictly inside this verification directory (NEVER modify production source files).',
+        'Primary entry point MUST be `run_formal_verify.py` (Python 3 stdlib only; include transparent Windows->WSL2 bootstrap if target binaries/compilers live in WSL2; you may also emit standalone compiled verification driver source files compiled by `run_formal_verify.py` against the built libraries/headers).',
         'Write all temporary files strictly under `VERIFY_OUT_DIR` (never `/tmp`).',
-        'Emit EVERY file strictly wrapped as:\n<<<VERIFY_FILE_START: relative/path.py >>>\n...\n<<<VERIFY_FILE_END: relative/path.py >>>',
+        'Emit EVERY file strictly wrapped as:\n<<<VERIFY_FILE_START: relative/path >>>\n...\n<<<VERIFY_FILE_END: relative/path >>>',
       ].join('\n');
 
       const s5 = await cleanRoomStreamCall({
@@ -1826,7 +1831,8 @@ export async function runAutonomousPipeline(
         systemPrompt: stage5System,
         userPrompt: [
           `## PROBED LOCAL ENVIRONMENT & BUILT OUTPUTS\n${updatedEnvFacts}`,
-          `## STAGE-4 COMPRESSED FORMAL VERIFICATION LOGIC IR\n${stage4Text}`,
+          `## TARGET CODEBASE COMPRESSED REPRESENTATION (EXACT PUBLIC HEADERS, SYMBOLS, PATHS & CLI INTERFACES)\n${afterSnap.text}`,
+          `## STAGE-4 COMPRESSED FORMAL VERIFICATION SPECIFICATION\n${stage4Text}`,
         ].join('\n\n'),
         outDir: state.outDir,
         traceFile: state.traceFile,
@@ -1839,6 +1845,14 @@ export async function runAutonomousPipeline(
         `[AutoPipeline:stage5] Materialized ${mat.length} file(s): ${mat.map((f) => `${f.rel}(${f.lines}L)`).join(', ')}`,
       );
     }
+
+    // ── STAGE 6: Live Execution of Independent Formal Verification Suite ──
+    await writeLiveStatusDashboard(
+      rootDir,
+      state,
+      'Stage 6: Running Independent Formal Verification Suite Live',
+      latestIrStats,
+    );
 
     const resolvePythonExe = (): string => {
       const candidates =

@@ -41,6 +41,11 @@ import {
 } from '@google/gemini-cli-core';
 
 import { loadCliConfig, parseArguments } from './config/config.js';
+import {
+  loadLatestPipelineState,
+  runAutonomousPipeline,
+  shouldUseAutonomousPipeline,
+} from './autonomousOrchestrator.js';
 import * as cliConfig from './config/config.js';
 import { readStdin } from './utils/readStdin.js';
 import { createHash } from 'node:crypto';
@@ -999,22 +1004,23 @@ export async function main() {
       }
     }
 
-    if (!input) {
+    if (!input && !argv.resumePipeline) {
       debugLogger.error(
-        `No input provided via stdin. Input can be provided by piping data into gemini or using the --prompt option.`,
+        `No input provided via stdin. Input can be provided by piping data into gemini or using the --prompt / --prompt-file option.`,
       );
       await runExitCleanup();
       process.exit(ExitCodes.FATAL_INPUT_ERROR);
     }
+    const resolvedInput = input ?? '';
 
     const prompt_id = sessionId;
     logUserPrompt(
       config,
       new UserPromptEvent(
-        input.length,
+        resolvedInput.length,
         prompt_id,
         config.getContentGeneratorConfig()?.authType,
-        input,
+        resolvedInput,
       ),
     );
 
@@ -1032,13 +1038,46 @@ export async function main() {
 
     initializeOutputListenersAndFlush(config);
 
-    await runNonInteractive({
-      config,
-      settings,
-      input,
-      prompt_id,
-      resumedSessionData,
-    });
+    if (argv.resumePipeline) {
+      const saved = loadLatestPipelineState(config.getTargetDir());
+      if (!saved) {
+        writeToStderr(
+          'No saved autonomous pipeline checkpoint found in .gemini/pipeline/latest-state.json.\n',
+        );
+        await runExitCleanup();
+        process.exit(ExitCodes.FATAL_INPUT_ERROR);
+      }
+      await runAutonomousPipeline({
+        config,
+        settings,
+        input: resolvedInput,
+        prompt_id,
+        resumedSessionData,
+        resumeFromState: saved,
+      });
+    } else if (
+      shouldUseAutonomousPipeline(
+        resolvedInput,
+        Boolean(argv.autonomous),
+        Boolean(argv.simple),
+      )
+    ) {
+      await runAutonomousPipeline({
+        config,
+        settings,
+        input: resolvedInput,
+        prompt_id,
+        resumedSessionData,
+      });
+    } else {
+      await runNonInteractive({
+        config,
+        settings,
+        input: resolvedInput,
+        prompt_id,
+        resumedSessionData,
+      });
+    }
     // Call cleanup before process.exit, which causes cleanup to not run
     await runExitCleanup();
     process.exit(ExitCodes.SUCCESS);

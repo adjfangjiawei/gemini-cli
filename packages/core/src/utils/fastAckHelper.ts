@@ -178,6 +178,10 @@ export async function generateFastAckText(
     maxOutputChars = DEFAULT_MAX_OUTPUT_CHARS,
   } = options;
 
+  if (process.env['GEMINI_ENABLE_FAST_ACK_LLM'] !== '1') {
+    return fallbackText;
+  }
+
   const safeInstruction = instruction.trim();
   if (!safeInstruction) {
     return fallbackText;

@@ -48,6 +48,8 @@ import {
   GEN_AI_USAGE_OUTPUT_TOKENS,
 } from '../telemetry/constants.js';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { isMcpToolName } from '../tools/mcp-tool.js';
 import { estimateTokenCountSync } from '../utils/tokenCalculation.js';
 
@@ -168,6 +170,110 @@ export class LoggingContentGenerator implements ContentGenerator {
     return this.wrapped.paidTier;
   }
 
+  private apiCallSeq = 0;
+
+  private _extractSystemInstructionText(sysInstr: unknown): string {
+    if (typeof sysInstr === 'string') return sysInstr;
+    if (sysInstr && typeof sysInstr === 'object') {
+      if ('parts' in sysInstr && Array.isArray((sysInstr as { parts?: unknown[] }).parts)) {
+        return (sysInstr as { parts: Array<{ text?: string }> }).parts
+          .map((p) => p.text ?? '')
+          .join('\n');
+      }
+      if ('text' in sysInstr && typeof (sysInstr as { text?: string }).text === 'string') {
+        return (sysInstr as { text: string }).text;
+      }
+    }
+    return safeJsonStringify(sysInstr ?? '');
+  }
+
+  private _dumpApiRequest(
+    callSeq: number,
+    kind: 'sync' | 'stream',
+    req: GenerateContentParameters,
+    userPromptId: string,
+    role: LlmRole,
+  ): void {
+    const dumpDir = process.env['GEMINI_DUMP_API_DIR']?.trim();
+    if (!dumpDir) return;
+    try {
+      fs.mkdirSync(dumpDir, { recursive: true });
+      const seqStr = String(callSeq).padStart(3, '0');
+      const safeRole = String(role).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const prefix = path.join(dumpDir, `call-${seqStr}-${safeRole}-${kind}`);
+      const cleanConfig = req.config
+        ? { ...req.config, abortSignal: undefined }
+        : undefined;
+      const payload = {
+        timestamp: new Date().toISOString(),
+        callSeq,
+        kind,
+        role,
+        model: req.model,
+        promptId: userPromptId,
+        config: cleanConfig,
+        contents: toContents(req.contents),
+      };
+      const serialized = safeJsonStringify(payload, 2);
+      fs.writeFileSync(`${prefix}-request.json`, serialized, 'utf8');
+      if (req.config?.systemInstruction) {
+        fs.writeFileSync(
+          `${prefix}-system-prompt.txt`,
+          this._extractSystemInstructionText(req.config.systemInstruction),
+          'utf8',
+        );
+      }
+      process.stderr.write(
+        `[ApiDump] -> call=${seqStr} role=${role} kind=${kind} model=${req.model} reqKB=${(Buffer.byteLength(serialized, 'utf8') / 1024).toFixed(1)} maxOut=${req.config?.maxOutputTokens ?? 'unset'} thinking=${safeJsonStringify(req.config?.thinkingConfig ?? null)}\n`,
+      );
+    } catch {
+      // Never fail API request due to dump error
+    }
+  }
+
+  private _dumpApiResponse(
+    callSeq: number,
+    kind: 'sync' | 'stream',
+    model: string,
+    role: LlmRole,
+    durationMs: number,
+    candidates?: Candidate[],
+    usageMetadata?: GenerateContentResponseUsageMetadata,
+    error?: unknown,
+  ): void {
+    const dumpDir = process.env['GEMINI_DUMP_API_DIR']?.trim();
+    if (!dumpDir) return;
+    try {
+      fs.mkdirSync(dumpDir, { recursive: true });
+      const seqStr = String(callSeq).padStart(3, '0');
+      const safeRole = String(role).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const prefix = path.join(dumpDir, `call-${seqStr}-${safeRole}-${kind}`);
+      const payload = {
+        timestamp: new Date().toISOString(),
+        callSeq,
+        kind,
+        role,
+        model,
+        durationMs,
+        usageMetadata: usageMetadata ?? null,
+        candidates: candidates ?? [],
+        error: error
+          ? {
+              message: error instanceof Error ? error.message : String(error),
+              stack: error instanceof Error ? error.stack : undefined,
+            }
+          : null,
+      };
+      fs.writeFileSync(
+        `${prefix}-response.json`,
+        safeJsonStringify(payload, 2),
+        'utf8',
+      );
+    } catch {
+      // Never fail API response due to dump error
+    }
+  }
+
   private shouldRecordPromptPayloads(): boolean {
     return (
       Boolean(this.config.getTelemetryLogPromptsEnabled?.()) &&
@@ -282,6 +388,65 @@ export class LoggingContentGenerator implements ContentGenerator {
     }
 
     logApiResponse(this.config, event);
+
+    // Universal JSONL API call telemetry (captures 100% of main & helper calls)
+    const traceFile = process.env['GEMINI_BENCHMARK_TRACE_FILE']?.trim();
+    if (traceFile) {
+      try {
+        const allParts =
+          responseCandidates?.flatMap((c) => c.content?.parts ?? []) ?? [];
+        const calledTools = allParts
+          .filter((p) => p.functionCall)
+          .map((p) => p.functionCall?.name || 'unknown');
+        const textChars = allParts
+          .filter((p) => typeof p.text === 'string' && !p.thought)
+          .reduce((acc, p) => acc + (p.text?.length ?? 0), 0);
+        const thoughtChars = allParts
+          .filter((p) => typeof p.text === 'string' && p.thought)
+          .reduce((acc, p) => acc + (p.text?.length ?? 0), 0);
+        const functionCallArgChars = allParts
+          .filter((p) => p.functionCall)
+          .reduce(
+            (acc, p) => acc + JSON.stringify(p.functionCall?.args ?? {}).length,
+            0,
+          );
+        const finishReason =
+          [...(responseCandidates ?? [])]
+            .reverse()
+            .find((c) => c.finishReason)?.finishReason ?? null;
+        const promptTokens = usageMetadata?.promptTokenCount ?? 0;
+        const candidatesTokens = usageMetadata?.candidatesTokenCount ?? 0;
+        const thoughtsTokens = usageMetadata?.thoughtsTokenCount ?? 0;
+        const cachedTokens = usageMetadata?.cachedContentTokenCount ?? 0;
+        const totalTokens = usageMetadata?.totalTokenCount ?? 0;
+        const entry = {
+          timestamp: new Date().toISOString(),
+          role,
+          model,
+          promptId: prompt_id,
+          durationMs,
+          finishReason,
+          promptTokens,
+          cachedTokens,
+          candidatesTokens,
+          thoughtsTokens,
+          effectiveOutputTokens: candidatesTokens + thoughtsTokens,
+          totalTokens,
+          functionCallCount: calledTools.length,
+          toolNames: calledTools,
+          textChars,
+          thoughtChars,
+          functionCallArgChars,
+          totalOutputChars: textChars + thoughtChars + functionCallArgChars,
+        };
+        fs.appendFileSync(traceFile, JSON.stringify(entry) + '\n', 'utf8');
+        process.stderr.write(
+          `[BenchmarkTrace] role=${role} model=${model} in=${promptTokens} (cached=${cachedTokens}) out=${candidatesTokens} thought=${thoughtsTokens} effOut=${candidatesTokens + thoughtsTokens} tools=${calledTools.length}[${calledTools.join(',')}] dur=${durationMs}ms finish=${finishReason}\n`,
+        );
+      } catch {
+        // Never fail API response logging due to trace file errors
+      }
+    }
   }
 
   private _fixGaxiosErrorData(error: unknown): void {
@@ -385,8 +550,10 @@ export class LoggingContentGenerator implements ContentGenerator {
         spanMetadata.input = req.contents;
 
         const startTime = Date.now();
+        const callSeq = ++this.apiCallSeq;
         const contents: Content[] = toContents(req.contents);
         const serverDetails = this._getEndpointUrl(req, 'generateContent');
+        this._dumpApiRequest(callSeq, 'sync', req, userPromptId, role);
         this.logApiRequest(
           contents,
           req.model,
@@ -408,6 +575,15 @@ export class LoggingContentGenerator implements ContentGenerator {
           spanMetadata.attributes[GEN_AI_USAGE_OUTPUT_TOKENS] =
             response.usageMetadata?.candidatesTokenCount ?? 0;
           const durationMs = Date.now() - startTime;
+          this._dumpApiResponse(
+            callSeq,
+            'sync',
+            response.modelVersion || req.model,
+            role,
+            durationMs,
+            response.candidates,
+            response.usageMetadata,
+          );
           this._logApiResponse(
             contents,
             durationMs,
@@ -439,6 +615,16 @@ export class LoggingContentGenerator implements ContentGenerator {
 
           this._fixGaxiosErrorData(error);
 
+          this._dumpApiResponse(
+            callSeq,
+            'sync',
+            req.model,
+            role,
+            durationMs,
+            undefined,
+            undefined,
+            error,
+          );
           this._logApiError(
             durationMs,
             error,
@@ -479,6 +665,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         spanMetadata.input = req.contents;
 
         const startTime = Date.now();
+        const callSeq = ++this.apiCallSeq;
         const serverDetails = this._getEndpointUrl(
           req,
           'generateContentStream',
@@ -490,6 +677,7 @@ export class LoggingContentGenerator implements ContentGenerator {
           this.config.setLatestApiRequest(req);
         }
 
+        this._dumpApiRequest(callSeq, 'stream', req, userPromptId, role);
         this.logApiRequest(
           toContents(req.contents),
           req.model,
@@ -510,6 +698,16 @@ export class LoggingContentGenerator implements ContentGenerator {
           const durationMs = Date.now() - startTime;
 
           this._fixGaxiosErrorData(error);
+          this._dumpApiResponse(
+            callSeq,
+            'stream',
+            req.model,
+            role,
+            durationMs,
+            undefined,
+            undefined,
+            error,
+          );
 
           this._logApiError(
             durationMs,
@@ -531,6 +729,7 @@ export class LoggingContentGenerator implements ContentGenerator {
           userPromptId,
           role,
           spanMetadata,
+          callSeq,
         );
       },
     );
@@ -543,22 +742,60 @@ export class LoggingContentGenerator implements ContentGenerator {
     userPromptId: string,
     role: LlmRole,
     spanMetadata: SpanMetadata,
+    callSeq: number,
   ): AsyncGenerator<GenerateContentResponse> {
     const responses: GenerateContentResponse[] = [];
 
     let lastUsageMetadata: GenerateContentResponseUsageMetadata | undefined;
     const serverDetails = this._getEndpointUrl(req, 'generateContentStream');
     const requestContents: Content[] = toContents(req.contents);
+    const traceProgress = Boolean(
+      process.env['GEMINI_DUMP_API_DIR']?.trim() ||
+        process.env['GEMINI_BENCHMARK_TRACE_FILE']?.trim(),
+    );
+    let lastProgressAt = startTime;
+    let streamThoughtChars = 0;
+    let streamTextChars = 0;
+    let streamFnCalls = 0;
     try {
       for await (const response of stream) {
         responses.push(response);
         if (response.usageMetadata) {
           lastUsageMetadata = response.usageMetadata;
         }
+        if (traceProgress) {
+          const parts =
+            response.candidates?.flatMap((c) => c.content?.parts ?? []) ?? [];
+          for (const p of parts) {
+            if (p.functionCall) streamFnCalls++;
+            else if (typeof p.text === 'string' && p.thought)
+              streamThoughtChars += p.text.length;
+            else if (typeof p.text === 'string') streamTextChars += p.text.length;
+          }
+          const now = Date.now();
+          if (responses.length === 1 || now - lastProgressAt >= 15000) {
+            lastProgressAt = now;
+            process.stderr.write(
+              `[StreamProgress] call=${String(callSeq).padStart(3, '0')} chunks=${responses.length} thoughtChars=${streamThoughtChars} textChars=${streamTextChars} fnCalls=${streamFnCalls} elapsed=${Math.round((now - startTime) / 1000)}s\n`,
+            );
+          }
+        }
         yield response;
       }
       // Only log successful API response if no error occurred
       const durationMs = Date.now() - startTime;
+      const flatCandidates = responses.flatMap(
+        (response) => response.candidates || [],
+      );
+      this._dumpApiResponse(
+        callSeq,
+        'stream',
+        responses[0]?.modelVersion || req.model,
+        role,
+        durationMs,
+        flatCandidates,
+        lastUsageMetadata,
+      );
       this._logApiResponse(
         requestContents,
         durationMs,
@@ -566,7 +803,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         userPromptId,
         role,
         responses[0]?.responseId,
-        responses.flatMap((response) => response.candidates || []),
+        flatCandidates,
         lastUsageMetadata,
         this.config.getTelemetryLogPromptsEnabled?.()
           ? safeJsonStringify(
@@ -597,6 +834,16 @@ export class LoggingContentGenerator implements ContentGenerator {
     } catch (error) {
       spanMetadata.error = error;
       const durationMs = Date.now() - startTime;
+      this._dumpApiResponse(
+        callSeq,
+        'stream',
+        responses[0]?.modelVersion || req.model,
+        role,
+        durationMs,
+        responses.flatMap((response) => response.candidates || []),
+        lastUsageMetadata,
+        error,
+      );
       this._logApiError(
         durationMs,
         error,

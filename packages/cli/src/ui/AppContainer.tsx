@@ -169,6 +169,13 @@ import { useTerminalSetupPrompt } from './utils/terminalSetup.js';
 import { useHookDisplayState } from './hooks/useHookDisplayState.js';
 import { useBackgroundTaskManager } from './hooks/useBackgroundTaskManager.js';
 import {
+  AutonomousSteerController,
+  loadLatestPipelineState,
+  runAutonomousPipeline,
+  shouldUseAutonomousPipeline,
+  type PipelineCheckpointState,
+} from '../autonomousOrchestrator.js';
+import {
   WARNING_PROMPT_DURATION_MS,
   QUEUE_ERROR_DISPLAY_DURATION_MS,
   EXPAND_HINT_DURATION_MS,
@@ -1624,20 +1631,41 @@ Logging in with Google... Restarting Gemini CLI to continue.
     ],
   );
 
-  const handleHintSubmit = useCallback(
-    (hint: string) => {
-      const trimmed = hint.trim();
-      if (!trimmed) {
-        return;
+  const autoSteerRef = useRef<AutonomousSteerController | null>(null);
+  const [isAutonomousRunning, setIsAutonomousRunning] = useState(false);
+
+  const launchInteractiveAutonomousPipeline = useCallback(
+    (promptText: string, resumeState?: PipelineCheckpointState) => {
+      const controller = new AutonomousSteerController();
+      controller.onEvent = (kind, msg) => {
+        historyManager.addItem({
+          type: kind === 'error' ? 'error' : kind === 'steer' ? 'hint' : 'info',
+          text: msg,
+        });
+      };
+      autoSteerRef.current = controller;
+      setIsAutonomousRunning(true);
+      if (!resumeState) {
+        historyManager.addItem({
+          type: 'user',
+          text: promptText,
+        });
       }
-      config.injectionService.addInjection(trimmed, 'user_steering');
-      // Render hints with a distinct style.
-      historyManager.addItem({
-        type: 'hint',
-        text: trimmed,
+      void runAutonomousPipeline({
+        config,
+        settings,
+        input: promptText,
+        prompt_id: config.getSessionId(),
+        steerController: controller,
+        resumeFromState: resumeState,
+      }).finally(() => {
+        if (autoSteerRef.current === controller) {
+          autoSteerRef.current = null;
+        }
+        setIsAutonomousRunning(false);
       });
     },
-    [config, historyManager],
+    [config, settings, historyManager],
   );
 
   const handleFinalSubmit = useCallback(
@@ -1652,11 +1680,43 @@ Logging in with Google... Restarting Gemini CLI to continue.
         }
       }
 
-      const isSlash = isSlashCommand(submittedValue.trim());
-      const isIdle = streamingState === StreamingState.Idle;
+      const trimmed = submittedValue.trim();
+      const isSlash = isSlashCommand(trimmed);
+
+      // Interactive `/resume pipeline` resumes any paused/interrupted autonomous pipeline checkpoint!
+      if (/^\/resume\s+pipeline(?:\s+([\s\S]*))?$/i.test(trimmed)) {
+        const extraSteer =
+          trimmed.replace(/^\/resume\s+pipeline/i, '').trim() || '';
+        const saved = loadLatestPipelineState(config.getTargetDir());
+        if (!saved) {
+          historyManager.addItem({
+            type: 'info',
+            text: 'No saved autonomous pipeline checkpoint found in .gemini/pipeline/latest-state.json.',
+          });
+        } else if (autoSteerRef.current?.isRunning) {
+          historyManager.addItem({
+            type: 'info',
+            text: 'Autonomous pipeline is already running. Press Enter to queue or Alt+M to steer immediately.',
+          });
+        } else {
+          launchInteractiveAutonomousPipeline(extraSteer, saved);
+        }
+        addInput(submittedValue);
+        return;
+      }
+
+      // If autonomous 5-stage pipeline is active, Enter ALWAYS pushes to steering queue (never breaks current call!)
+      if (autoSteerRef.current?.isRunning && !isSlash) {
+        autoSteerRef.current.enqueue(trimmed);
+        addInput(submittedValue);
+        return;
+      }
+
+      const isIdle = streamingState === StreamingState.Idle && !isAutonomousRunning;
       const isAgentRunning =
         streamingState === StreamingState.Responding ||
-        isToolExecuting(pendingHistoryItems);
+        isToolExecuting(pendingHistoryItems) ||
+        isAutonomousRunning;
 
       if (isSlash && isAgentRunning) {
         const { commandToExecute } = parseSlashCommand(
@@ -1670,8 +1730,13 @@ Logging in with Google... Restarting Gemini CLI to continue.
         }
       }
 
-      if (config.isModelSteeringEnabled() && isAgentRunning && !isSlash) {
-        handleHintSubmit(submittedValue);
+      // While regular agent turn is running, Enter pushes to queue (Alt+M sends immediately!)
+      if (isAgentRunning && !isSlash) {
+        addMessage(submittedValue);
+        historyManager.addItem({
+          type: 'hint',
+          text: `[排队中 — 按 Alt+M 可立即插队发送] ${trimmed}`,
+        });
         addInput(submittedValue);
         return;
       }
@@ -1682,6 +1747,13 @@ Logging in with Google... Restarting Gemini CLI to continue.
         (!isCompressing && isIdle && isMcpOrConfigReady)
       ) {
         if (!isSlash) {
+          // Engineering directives in interactive TUI automatically use the steerable,
+          // checkpointed 5-stage Clean-Room pipeline unless --simple / GEMINI_SIMPLE_MODE=1!
+          if (shouldUseAutonomousPipeline(trimmed, false, false)) {
+            launchInteractiveAutonomousPipeline(trimmed);
+            addInput(submittedValue);
+            return;
+          }
           const permissions = await checkPermissions(submittedValue, config);
           if (permissions.length > 0) {
             setPermissionConfirmationRequest({
@@ -1702,7 +1774,6 @@ Logging in with Google... Restarting Gemini CLI to continue.
         }
         void submitQuery(submittedValue);
       } else {
-        // Check messageQueue.length === 0 to only notify on the first queued item
         if (
           isIdle &&
           !isCompressing &&
@@ -1737,9 +1808,60 @@ Logging in with Google... Restarting Gemini CLI to continue.
       isAlternateBuffer,
       refreshStatic,
       reset,
-      handleHintSubmit,
+      historyManager,
       isConfigInitialized,
       triggerExpandHint,
+      isAutonomousRunning,
+      launchInteractiveAutonomousPipeline,
+    ],
+  );
+
+  /**
+   * Alt+M Immediate Send / Course-Correction Preempt:
+   *   - During Autonomous Pipeline: aborts active in-flight call immediately and
+   *     re-steers the current stage with the user's correction right away.
+   *   - During normal streaming: cancels ongoing turn immediately and submits now.
+   *   - When idle: submits immediately.
+   */
+  const handleImmediateSubmit = useCallback(
+    async (submittedValue: string) => {
+      const trimmed = submittedValue.trim();
+      if (!trimmed) return;
+      addInput(submittedValue);
+
+      if (autoSteerRef.current?.isRunning) {
+        autoSteerRef.current.triggerImmediate(trimmed);
+        return;
+      }
+
+      const isAgentRunning =
+        streamingState === StreamingState.Responding ||
+        isToolExecuting(pendingHistoryItems);
+
+      if (isAgentRunning) {
+        historyManager.addItem({
+          type: 'hint',
+          text: `[⚡ Alt+M 立即插队发送] ${trimmed}`,
+        });
+        try {
+          await cancelOngoingRequest?.();
+        } catch {
+          // ignore cancellation errors
+        }
+        void submitQuery(trimmed);
+        return;
+      }
+
+      await handleFinalSubmit(trimmed);
+    },
+    [
+      addInput,
+      streamingState,
+      pendingHistoryItems,
+      historyManager,
+      cancelOngoingRequest,
+      submitQuery,
+      handleFinalSubmit,
     ],
   );
 
@@ -3059,6 +3181,7 @@ Logging in with Google... Restarting Gemini CLI to continue.
       onEscapePromptChange: handleEscapePromptChange,
       refreshStatic,
       handleFinalSubmit,
+      handleImmediateSubmit,
       handleClearScreen,
       handleProQuotaChoice,
       handleValidationChoice,
@@ -3161,6 +3284,7 @@ Logging in with Google... Restarting Gemini CLI to continue.
       handleEscapePromptChange,
       refreshStatic,
       handleFinalSubmit,
+      handleImmediateSubmit,
       handleClearScreen,
       handleProQuotaChoice,
       handleValidationChoice,

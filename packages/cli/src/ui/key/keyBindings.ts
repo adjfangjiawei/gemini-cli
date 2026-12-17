@@ -74,6 +74,7 @@ export enum Command {
 
   // Text Input
   SUBMIT = 'input.submit',
+  SUBMIT_IMMEDIATE = 'input.submitImmediate',
   QUEUE_MESSAGE = 'input.queueMessage',
   NEWLINE = 'input.newline',
   OPEN_EXTERNAL_EDITOR = 'input.openExternalEditor',
@@ -359,6 +360,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   // Text Input
   // Must also exclude shift to allow shift+enter for newline
   [Command.SUBMIT, [new KeyBinding('enter')]],
+  [Command.SUBMIT_IMMEDIATE, [new KeyBinding('alt+m')]],
   [Command.QUEUE_MESSAGE, [new KeyBinding('tab')]],
   [
     Command.NEWLINE,
@@ -388,7 +390,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.SHOW_ERROR_DETAILS, [new KeyBinding('f12')]],
   [Command.SHOW_FULL_TODOS, [new KeyBinding('ctrl+t')]],
   [Command.SHOW_IDE_CONTEXT_DETAIL, [new KeyBinding('f4')]],
-  [Command.TOGGLE_MARKDOWN, [new KeyBinding('alt+m')]],
+  [Command.TOGGLE_MARKDOWN, [new KeyBinding('f10')]],
   [Command.TOGGLE_COPY_MODE, [new KeyBinding('f9')]],
   [Command.TOGGLE_MOUSE_MODE, [new KeyBinding('ctrl+s')]],
   [Command.TOGGLE_YOLO, [new KeyBinding('ctrl+y')]],
@@ -508,6 +510,7 @@ export const commandCategories: readonly CommandCategory[] = [
     title: 'Text Input',
     commands: [
       Command.SUBMIT,
+      Command.SUBMIT_IMMEDIATE,
       Command.QUEUE_MESSAGE,
       Command.NEWLINE,
       Command.OPEN_EXTERNAL_EDITOR,
@@ -623,7 +626,9 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.COLLAPSE_SUGGESTION]: 'Collapse an inline suggestion.',
 
   // Text Input
-  [Command.SUBMIT]: 'Submit the current prompt.',
+  [Command.SUBMIT]: 'Submit the current prompt (queues if AI is busy).',
+  [Command.SUBMIT_IMMEDIATE]:
+    'Immediately preempt/steer the AI with the current prompt (Alt+M).',
   [Command.QUEUE_MESSAGE]:
     'Queue the current prompt to be processed after the current task finishes.',
   [Command.NEWLINE]: 'Insert a newline without submitting.',

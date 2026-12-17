@@ -10,6 +10,7 @@
 import {
   createUserContent,
   FinishReason,
+  ThinkingLevel,
   type GenerateContentResponse,
   type Content,
   type Part,
@@ -1164,6 +1165,40 @@ export class GeminiChat {
         tools: this.tools,
         abortSignal,
       };
+
+      // Unlock single-generation output and deep thinking for Gemini 4 / custom env overrides
+      const maxOutEnv = process.env['GEMINI_MAX_OUTPUT_TOKENS'];
+      if (maxOutEnv !== undefined && maxOutEnv.trim() !== '') {
+        const parsedMaxOut = Number(maxOutEnv);
+        if (parsedMaxOut === 0) {
+          delete config.maxOutputTokens;
+        } else if (Number.isFinite(parsedMaxOut) && parsedMaxOut > 0) {
+          config.maxOutputTokens = parsedMaxOut;
+        }
+      } else if (modelToUse.startsWith('gemini-4')) {
+        config.maxOutputTokens = 1_048_576;
+      }
+
+      const thinkLevelEnv = process.env['GEMINI_THINKING_LEVEL']?.trim().toUpperCase();
+      const thinkBudgetEnv = process.env['GEMINI_THINKING_BUDGET']?.trim();
+      if (thinkLevelEnv && thinkLevelEnv in ThinkingLevel) {
+        config.thinkingConfig = {
+          ...(config.thinkingConfig ?? {}),
+          includeThoughts: true,
+          thinkingLevel: ThinkingLevel[thinkLevelEnv as keyof typeof ThinkingLevel],
+        };
+      } else if (thinkBudgetEnv && Number.isFinite(Number(thinkBudgetEnv))) {
+        config.thinkingConfig = {
+          ...(config.thinkingConfig ?? {}),
+          includeThoughts: true,
+          thinkingBudget: Number(thinkBudgetEnv),
+        };
+      } else if (modelToUse.startsWith('gemini-4') && !config.thinkingConfig) {
+        config.thinkingConfig = {
+          includeThoughts: true,
+          thinkingLevel: ThinkingLevel.HIGH,
+        };
+      }
 
       // Apply Context-Aware Retries (On-Retry Nudging) to guide the model out of silent loops.
       // The nudge message is appended to the contents array (end of conversation) rather than modifying

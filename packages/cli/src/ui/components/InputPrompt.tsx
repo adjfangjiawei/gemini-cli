@@ -116,6 +116,7 @@ export type ScrollableItem =
 
 export interface InputPromptProps {
   onSubmit: (value: string) => void;
+  onImmediateSubmit?: (value: string) => void;
   onClearScreen: () => void;
   config: Config;
   slashCommands: readonly SlashCommand[];
@@ -206,6 +207,7 @@ export function tryTogglePasteExpansion(buffer: TextBuffer): boolean {
 
 export const InputPrompt: React.FC<InputPromptProps> = ({
   onSubmit,
+  onImmediateSubmit,
   onClearScreen,
   config,
   slashCommands,
@@ -457,6 +459,35 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
     currentCursorOffset: buffer.getOffset(),
     onChange: customSetTextAndResetCompletionSignal,
   });
+
+  const handleImmediateSubmitAndClear = useCallback(
+    (submittedValue: string) => {
+      let processedValue = submittedValue;
+      if (buffer.pastedContent) {
+        processedValue = expandPastePlaceholders(
+          processedValue,
+          buffer.pastedContent,
+        );
+      }
+      buffer.setText('');
+      resetTurnBaseline();
+      if (onImmediateSubmit) {
+        onImmediateSubmit(processedValue);
+      } else {
+        onSubmit(processedValue);
+      }
+      resetCompletionState();
+      resetReverseSearchCompletionState();
+    },
+    [
+      buffer,
+      onImmediateSubmit,
+      onSubmit,
+      resetCompletionState,
+      resetReverseSearchCompletionState,
+      resetTurnBaseline,
+    ],
+  );
 
   const handleSubmit = useCallback(
     (submittedValue: string) => {
@@ -1249,6 +1280,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           if (nextCommand !== null) buffer.setText(nextCommand);
           return true;
         }
+      }
+
+      if (keyMatchers[Command.SUBMIT_IMMEDIATE](key)) {
+        if (buffer.text.trim()) {
+          handleImmediateSubmitAndClear(buffer.text.trim());
+        }
+        return true;
       }
 
       if (keyMatchers[Command.SUBMIT](key)) {

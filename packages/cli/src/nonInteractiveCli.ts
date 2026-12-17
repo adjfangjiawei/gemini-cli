@@ -350,9 +350,29 @@ export async function runNonInteractive(
         });
       }
 
+      const totalDeepThinkPhases = Math.max(
+        0,
+        Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '0') || 0,
+      );
+      let currentDeepThinkPhase = totalDeepThinkPhases > 0 ? 1 : 0;
+      const originalThinkingLevel = process.env['GEMINI_THINKING_LEVEL'];
+      if (totalDeepThinkPhases > 0) {
+        process.stderr.write(
+          `[DeepThink] Multi-phase Think-Before-Act enabled (${totalDeepThinkPhases} HIGH thinking phase(s) -> Execution phase, KV prefix preserved)\n`,
+        );
+        query = [
+          ...query,
+          {
+            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — THINK COMPLETELY BEFORE WRITING ANY CODE]\nDo NOT write, edit, or delete any files in this phase.\n**STRICT ANTI-SHORT-CALL DISCIPLINE:** You may issue **AT MOST ONE** comprehensive read-only \`batch_ops({ reads: [...], commands: [...] })\` call if any exact raw lines or repo reference checks are still needed—pack EVERY single read and inspection command you could possibly want into that ONE batch (NEVER trickle 2, 3, 4, or 5 small sequential read/shell turns!). Immediately after that single batch returns (or immediately if you already have all facts), output your complete, exhaustive, zero-ambiguity Engineering Design Blueprint & Proof covering EVERY file to create/modify/delete, exact YAML/Lua schemas, exact symbol dependency DAG, exact root-cause fix for all compile/audit issues, and exact verification commands. Then stop without calling write tools so execution runs cleanly in the next phase with full KV cache reuse.`,
+          },
+        ];
+      }
+
       let currentMessages: Content[] = [{ role: 'user', parts: query }];
 
       let turnCount = 0;
+      let phase1ReadBatches = 0;
+      let consecutiveShortTurns = 0;
       let invalidStreamError: string | undefined;
       const warnings: string[] = [];
       while (true) {
@@ -677,8 +697,78 @@ export async function runNonInteractive(
             );
           }
 
+          // Anti-Short-Call Structural Guard:
+          // 1. In Deep-Think Phase 1, after 1 read/lookup batch, force immediate blueprint output.
+          // 2. Across any phase, detect consecutive tiny trickle tool turns and inject a hard intervention.
+          const totalCallArgChars = toolCallRequests.reduce(
+            (acc, tc) => acc + JSON.stringify(tc.args ?? {}).length,
+            0,
+          );
+          const isTinyTurn =
+            toolCallRequests.length <= 2 &&
+            totalCallArgChars < 1800 &&
+            responseText.length < 1500;
+          consecutiveShortTurns = isTinyTurn ? consecutiveShortTurns + 1 : 0;
+
+          if (currentDeepThinkPhase === 1) {
+            phase1ReadBatches++;
+            if (phase1ReadBatches >= 1) {
+              toolResponseParts.push({
+                text: '\n[SYSTEM MANDATE — ZERO SHORT CALLS]: Your single allowed Phase-1 read/lookup batch is now complete. DO NOT issue another small read or shell lookup turn! Think deeply over everything in context and output your COMPLETE, EXHAUSTIVE Engineering Blueprint & Proof RIGHT NOW.',
+              });
+            }
+          } else if (consecutiveShortTurns >= 2) {
+            toolResponseParts.push({
+              text: '\n[SYSTEM ANTI-SHORT-CALL INTERVENTION]: You just emitted 2+ consecutive short trickle turns. Short calls are ABSOLUTELY UNACCEPTABLE. Stop probing one tiny item per turn—batch ALL remaining reads, ALL file fixes, and ALL verification commands into ONE single comprehensive high-density turn RIGHT NOW.',
+            });
+          }
+
           currentMessages = [{ role: 'user', parts: toolResponseParts }];
+        } else if (
+          !invalidStreamError &&
+          currentDeepThinkPhase > 0 &&
+          currentDeepThinkPhase <= totalDeepThinkPhases
+        ) {
+          currentDeepThinkPhase++;
+          if (currentDeepThinkPhase <= totalDeepThinkPhases) {
+            process.stderr.write(
+              `[DeepThink] Advancing to continued adversarial thinking phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (thinkingLevel=HIGH, KV prefix preserved)\n`,
+            );
+            currentMessages = [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[DEEP-THINK CONTINUATION PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases} — ADVERSARIAL SELF-CRITIQUE]\nStill do NOT write files yet. Critically attack your blueprint above against every requirement, upstream source detail, macro/C99 portability rule, downstream reference, and audit check. Identify and resolve every subtle flaw or ambiguity, and output the finalized delta/locked blueprint.`,
+                  },
+                ],
+              },
+            ];
+            continue;
+          } else {
+            const execThinkingLevel =
+              process.env['GEMINI_EXEC_THINKING_LEVEL']?.trim().toUpperCase() ||
+              'MEDIUM';
+            process.env['GEMINI_THINKING_LEVEL'] = execThinkingLevel;
+            process.stderr.write(
+              `[DeepThink] All ${totalDeepThinkPhases} thinking phase(s) complete -> entering EXECUTION phase (thinkingLevel=${execThinkingLevel}, KV prefix preserved)\n`,
+            );
+            currentMessages = [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[EXECUTION PHASE — BLUEPRINT LOCKED]\nYour engineering blueprint above is approved and locked. Do NOT waste time re-deriving the design from scratch—execute it completely right now:\n1. Emit ALL file writes in parallel \`write_file\` calls AND run ALL cleanup + real audit + real WSL \`gcpkg install\` verification commands via \`batch_ops({ commands: [...] })\` (with \`wait_for_previous: true\`).\n2. **STRICT ANTI-SHORT-CALL FIXING:** If real build or audit outputs reveal ANY errors or violations, NEVER debug them 1 small command per turn! Batch ALL diagnostic reads, ALL fixes, and ALL re-verification commands into **ONE single consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
+                  },
+                ],
+              },
+            ];
+            continue;
+          }
         } else {
+          if (originalThinkingLevel !== undefined) {
+            process.env['GEMINI_THINKING_LEVEL'] = originalThinkingLevel;
+          }
           // Emit final result event for streaming JSON
           if (streamFormatter) {
             const metrics = uiTelemetryService.getMetrics();

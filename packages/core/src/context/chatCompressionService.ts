@@ -37,12 +37,13 @@ import {
   LATEST_GEMINI_FLASH_LITE_MODEL,
 } from '../config/models.js';
 import { PreCompressTrigger } from '../hooks/types.js';
+import { runDeterministicMemoryReclaim } from './deterministicMemoryEngine.js';
 
 /**
  * Default threshold for compression token count as a fraction of the model's
  * token limit. If the chat history exceeds this threshold, it will be compressed.
  */
-export const DEFAULT_COMPRESSION_TOKEN_THRESHOLD = 0.5;
+export const DEFAULT_COMPRESSION_TOKEN_THRESHOLD = 0.9;
 
 /**
  * Number of recent tool response turns that must be preserved at full fidelity.
@@ -64,6 +65,11 @@ export const RETRIEVAL_TOOL_NAMES_EXEMPT_FROM_COLLAPSE: ReadonlySet<string> =
     'glob',
     'search_file_content',
     'find_files',
+    'batch_ops',
+    'repo_map',
+    'read_context_bundle',
+    'code_logic_ir',
+    'kv_memory',
   ]);
 
 export function isExemptRetrievalTool(
@@ -91,16 +97,16 @@ export const COLLAPSED_FUNCTION_RESPONSE_MAX_BYTES = 2048; // 2 KB
  * Maximum cumulative bytes of older retrieval tool outputs (beyond the recent protected
  * turns) that may remain uncollapsed before older retrieval turns are also collapsed.
  */
-export const MAX_EXEMPT_RETRIEVAL_HISTORY_BYTES = 64 * 1024; // 64 KB
+export const MAX_EXEMPT_RETRIEVAL_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MB
 
 /**
  * History byte size threshold at which older function responses are collapsed
  * even if estimated token counts have not yet reached the model compression threshold.
  */
-export const COLLAPSE_HISTORY_BYTE_THRESHOLD = 256 * 1024; // 256 KB
+export const COLLAPSE_HISTORY_BYTE_THRESHOLD = 16 * 1024 * 1024; // 16 MB
 
 /** Minimum bytes to reclaim before rewriting history for memory pressure alone. */
-export const COLLAPSE_MIN_RECLAIMABLE_BYTES = 128 * 1024;
+export const COLLAPSE_MIN_RECLAIMABLE_BYTES = 2 * 1024 * 1024;
 
 export interface CollapseOlderFunctionResponsesOptions {
   maxBytesPerOldResponse?: number;
@@ -718,13 +724,44 @@ export class ChatCompressionService {
         ? lastPromptTokenCount
         : estimateTokenCountSync(curatedHistory.flatMap((c) => c.parts || []));
 
-    // Don't compress if not forced and we are under the limit.
+    // Don't reclaim if not forced and we are comfortably below the high watermark.
+    // STRICT ZERO-LLM-SUMMARIZATION & ZERO-AMNESIA POLICY:
+    //   1. Below high watermark (default 85% of 1M window), NEVER touch history so
+    //      Gemini KV Prefix Cache stays 100% hot.
+    //   2. At >= high watermark (or when forced right before >1M overflow), run our
+    //      5-pass KV-backed Deterministic Virtual Memory Engine (0 LLM calls, Turn-0
+    //      specs permanently pinned, all evicted blocks losslessly indexed in
+    //      `.gemini/context-kv/` and O(1) retrievable via `kv_memory`).
+    //   3. Official lossy LLM `utility_compressor` is COMPLETELY DISABLED by default
+    //      (opt-in ONLY via GEMINI_USE_LEGACY_LLM_COMPRESS=1).
+    const modelWindow = tokenLimit(model);
     if (!force) {
-      const threshold =
+      if (process.env['GEMINI_DISABLE_AUTO_COMPRESS'] === '1') {
+        return {
+          newHistory: null,
+          info: {
+            originalTokenCount,
+            newTokenCount: originalTokenCount,
+            compressionStatus: CompressionStatus.NOOP,
+          },
+        };
+      }
+      const envThresholdRaw =
+        process.env['GEMINI_MEMORY_RECLAIM_THRESHOLD']?.trim() ||
+        process.env['GEMINI_COMPRESSION_THRESHOLD']?.trim();
+      const envThreshold =
+        envThresholdRaw && Number.isFinite(Number(envThresholdRaw))
+          ? Number(envThresholdRaw)
+          : undefined;
+      const configuredThreshold =
         (await config.getCompressionThreshold()) ??
         DEFAULT_COMPRESSION_TOKEN_THRESHOLD;
-      const isOverModelThreshold =
-        originalTokenCount >= threshold * tokenLimit(model);
+      const threshold =
+        envThreshold ??
+        (modelWindow >= 1_000_000
+          ? Math.max(configuredThreshold, 0.85)
+          : configuredThreshold);
+      const isOverModelThreshold = originalTokenCount >= threshold * modelWindow;
 
       if (!isOverModelThreshold) {
         return {
@@ -736,6 +773,54 @@ export class ChatCompressionService {
           },
         };
       }
+    }
+
+    // DEFAULT: KV-Backed Zero-LLM Deterministic Virtual Memory Reclamation
+    if (process.env['GEMINI_USE_LEGACY_LLM_COMPRESS'] !== '1') {
+      const targetBudget = Math.floor(modelWindow * 0.72);
+      const hardBudget = Math.floor(modelWindow * 0.85);
+      const result = runDeterministicMemoryReclaim(
+        curatedHistory,
+        config.getTargetDir(),
+        targetBudget,
+        hardBudget,
+      );
+
+      logChatCompression(
+        config,
+        makeChatCompressionEvent({
+          tokens_before: originalTokenCount,
+          tokens_after: result.newTokens,
+        }),
+      );
+
+      if (process.env['GEMINI_BENCHMARK_TRACE_FILE']) {
+        process.stderr.write(
+          `[DeterministicKVMemory] tokens ${originalTokenCount} -> ${result.newTokens} (reclaimed=${result.reclaimedTokens}, kvKeys=${result.stats.kvSyncedKeys}, cmds=${result.stats.resolvedCmdsCollapsed}, superseded=${result.stats.supersededFilesEvicted}, irDemoted=${result.stats.filesDemotedToIr}, kvEvicted=${result.stats.blocksEvictedToKv}, epochReboot=${result.epochRebooted})\n`,
+        );
+      }
+
+      if (result.reclaimedTokens > 0 || result.epochRebooted) {
+        return {
+          newHistory: result.newHistory,
+          info: {
+            originalTokenCount,
+            newTokenCount: result.newTokens,
+            // CONTENT_TRUNCATED updates chat history in-place via setHistory()
+            // without duplicating <environment_context> via startChat().
+            compressionStatus: CompressionStatus.CONTENT_TRUNCATED,
+          },
+        };
+      }
+
+      return {
+        newHistory: null,
+        info: {
+          originalTokenCount,
+          newTokenCount: originalTokenCount,
+          compressionStatus: CompressionStatus.NOOP,
+        },
+      };
     }
 
     // Apply token-based truncation to the entire history before splitting.
@@ -882,7 +967,28 @@ export class ChatCompressionService {
       };
     }
 
+    // PINNED TURN-0 SPECIFICATION INVARIANT:
+    // Even when compression IS manually forced, NEVER drop curatedHistory[0] (which holds
+    // the original user requirements and <preloaded_context> specifications/rules) so the
+    // AI can NEVER forget project rules or specifications.
+    const pinnedFirstUserTurn =
+      curatedHistory.length > 0 && curatedHistory[0].role === 'user'
+        ? curatedHistory[0]
+        : null;
     const extraHistory: Content[] = [
+      ...(pinnedFirstUserTurn
+        ? [
+            pinnedFirstUserTurn,
+            {
+              role: 'model',
+              parts: [
+                {
+                  text: 'Acknowledged. Original requirements and specifications remain pinned verbatim.',
+                },
+              ],
+            },
+          ]
+        : []),
       {
         role: 'user',
         parts: [{ text: finalSummary }],

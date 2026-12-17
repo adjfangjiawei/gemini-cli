@@ -1131,9 +1131,9 @@ const SETTINGS_SCHEMA = {
         label: 'Context Compression Threshold',
         category: 'Model',
         requiresRestart: true,
-        default: 0.5 as number,
+        default: 0.9 as number,
         description:
-          'The fraction of context usage at which to trigger context compression (e.g. 0.2, 0.3).',
+          'The fraction of context usage at which to trigger context compression (default 0.9 for 1M windows to preserve KV prefix cache and working memory).',
         showInDialog: true,
         unit: '%',
       },

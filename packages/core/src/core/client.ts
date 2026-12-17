@@ -28,6 +28,7 @@ import type { Config } from '../config/config.js';
 import { type AgentLoopContext } from '../config/agent-loop-context.js';
 import { getCoreSystemPrompt } from './prompts.js';
 import { checkNextSpeaker } from '../utils/nextSpeakerChecker.js';
+import { buildPreloadedContext } from '../utils/preloadContext.js';
 import { reportError } from '../utils/errorReporting.js';
 import { GeminiChat } from './geminiChat.js';
 import {
@@ -51,6 +52,7 @@ import {
   COLLAPSE_MIN_RECLAIMABLE_BYTES,
   collapseOlderFunctionResponses,
 } from '../context/chatCompressionService.js';
+import { syncHistoryToKvStore } from '../context/contextKvStore.js';
 import { AgentHistoryProvider } from '../context/agentHistoryProvider.js';
 import type { ContextManager } from '../context/contextManager.js';
 import type { HistoryTurn } from './agentChatHistory.js';
@@ -84,7 +86,7 @@ import {
 import { promptIdContext } from '../utils/promptIdContext.js';
 import { initializeContextManager } from '../context/initializer.js';
 
-const MAX_TURNS = 100;
+const MAX_TURNS = 1000;
 
 type TurnStreamOutcome = 'continue' | 'skip_next_speaker' | 'abort';
 
@@ -150,6 +152,7 @@ export class GeminiClient {
   private readonly toolOutputMaskingService: ToolOutputMaskingService;
   private contextManager?: ContextManager;
   private lastPromptId: string;
+  private hasPreloadedContext: boolean = false;
   private currentSequenceModel: string | null = null;
   private lastSentIdeContext: IdeContext | undefined;
   private forceFullIdeContext = true;
@@ -775,12 +778,20 @@ export class GeminiClient {
     } else {
       const compressed = await this.tryCompressChat(prompt_id, false, signal);
 
-      if (compressed.compressionStatus === CompressionStatus.COMPRESSED) {
+      if (
+        compressed.compressionStatus === CompressionStatus.COMPRESSED ||
+        compressed.compressionStatus === CompressionStatus.CONTENT_TRUNCATED
+      ) {
         yield { type: GeminiEventType.ChatCompressed, value: compressed };
       }
     }
 
-    const remainingTokenCount =
+    // Always-on default KV archiving: persist every substantive turn, spec, file,
+    // command output, and model blueprint as lossless KV pairs in `.gemini/context-kv/`
+    // BEFORE RAM approaches 1M tokens so eviction is 100% lossless & O(1) recoverable.
+    syncHistoryToKvStore(this.config.getTargetDir(), this.getHistory());
+
+    let remainingTokenCount =
       tokenLimit(modelForLimitCheck) - this.getChat().getLastPromptTokenCount();
 
     await this.tryMaskToolOutputs(this.getHistory());
@@ -792,6 +803,22 @@ export class GeminiClient {
       this.getContentGeneratorOrFail(),
       modelForLimitCheck,
     );
+
+    // Pre-overflow deterministic KV Virtual Memory rescue: if the incoming request
+    // would push total context past 1M tokens, run our 0-LLM 5-pass KV Virtual Memory
+    // reclaimer immediately instead of aborting with ContextWindowWillOverflow!
+    if (estimatedRequestTokenCount > remainingTokenCount) {
+      const rescued = await this.tryCompressChat(prompt_id, true, signal);
+      if (
+        rescued.compressionStatus === CompressionStatus.COMPRESSED ||
+        rescued.compressionStatus === CompressionStatus.CONTENT_TRUNCATED
+      ) {
+        yield { type: GeminiEventType.ChatCompressed, value: rescued };
+        remainingTokenCount =
+          tokenLimit(modelForLimitCheck) -
+          this.getChat().getLastPromptTokenCount();
+      }
+    }
 
     if (estimatedRequestTokenCount > remainingTokenCount) {
       yield {
@@ -1015,6 +1042,15 @@ export class GeminiClient {
 
     const hooksEnabled = this.config.getEnableHooks();
     const messageBus = this.context.messageBus;
+
+    if (!this.hasPreloadedContext) {
+      this.hasPreloadedContext = true;
+      const preloaded = await buildPreloadedContext(this.config, signal);
+      if (preloaded) {
+        const requestArray = Array.isArray(request) ? request : [request];
+        request = [{ text: preloaded }, ...requestArray];
+      }
+    }
 
     if (this.lastPromptId !== prompt_id) {
       this.loopDetector.reset(prompt_id, partListUnionToString(request));

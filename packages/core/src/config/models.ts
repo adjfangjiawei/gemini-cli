@@ -107,6 +107,10 @@ export const PREVIEW_GEMINI_FLASH_LITE_MODEL = 'none';
 export const GEMMA_4_31B_IT_MODEL = 'gemma-4-31b-it';
 export const GEMMA_4_26B_A4B_IT_MODEL = 'gemma-4-26b-a4b-it';
 
+export const GEMINI_4_CARBON_MODEL = 'gemini-4-carbon';
+export const GEMINI_4_HYDROGEN_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_4_NEON_MODEL = 'gemini-4-neon';
+
 export const VALID_GEMINI_MODELS = new Set([
   PREVIEW_GEMINI_MODEL,
   PREVIEW_GEMINI_3_1_MODEL,
@@ -126,6 +130,9 @@ export const VALID_GEMINI_MODELS = new Set([
 
   GEMMA_4_31B_IT_MODEL,
   GEMMA_4_26B_A4B_IT_MODEL,
+  GEMINI_4_CARBON_MODEL,
+  GEMINI_4_HYDROGEN_MODEL,
+  GEMINI_4_NEON_MODEL,
 ]);
 
 export interface BackendMappingContext {
@@ -158,6 +165,39 @@ export function getBackendModelMappings(
 
   if (useLatestFlashLite) {
     mappings[BASE_GEMINI_FLASH_LITE_MODEL] = LATEST_GEMINI_FLASH_LITE_MODEL;
+  }
+
+  // When routing through a custom Gemini gateway (e.g. Gemini 4 Carbon/Hydrogen),
+  // remap legacy internal helper models (classifier, loop-detection, summarizer,
+  // next-speaker-checker, compression) to an available helper model so internal
+  // auxiliary calls never fail with 404/503.
+  const helperOverride = process.env['GEMINI_HELPER_MODEL']?.trim();
+  const effectiveHelper =
+    helperOverride ||
+    (process.env['GOOGLE_GEMINI_BASE_URL'] &&
+    (process.env['GEMINI_MODEL']?.startsWith('gemini-4') ||
+      process.argv.some((a) => a.startsWith('gemini-4')))
+      ? GEMINI_4_HYDROGEN_MODEL
+      : undefined);
+  if (effectiveHelper) {
+    const legacyHelpers = [
+      PREVIEW_GEMINI_FLASH_MODEL,
+      BASE_GEMINI_FLASH_MODEL,
+      LATEST_GEMINI_FLASH_MODEL,
+      LEGACY_CCPA_FLASH_MODEL,
+      BASE_GEMINI_FLASH_LITE_MODEL,
+      LATEST_GEMINI_FLASH_LITE_MODEL,
+      PREVIEW_GEMINI_MODEL,
+      PREVIEW_GEMINI_3_1_MODEL,
+      DEFAULT_GEMINI_MODEL,
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-3.1-flash-lite-preview',
+      'flash-lite',
+    ];
+    for (const h of legacyHelpers) {
+      mappings[h] = effectiveHelper;
+    }
   }
 
   return mappings;
@@ -558,7 +598,13 @@ export function isProModel(
   if (config?.getExperimentalDynamicModelConfiguration?.() === true) {
     return config.modelConfigService.getModelDefinition(model)?.tier === 'pro';
   }
-  return model.toLowerCase().includes('pro');
+  const lower = model.toLowerCase();
+  return lower.includes('pro') || lower.includes('carbon') || lower.includes('neon');
+}
+
+export function isGemini4Model(model: string): boolean {
+  const resolved = resolveModel(model);
+  return /^gemini-4(\.|-|$)/.test(resolved);
 }
 
 /**
@@ -579,11 +625,11 @@ export function isGemini3Model(
     if (definition?.family) {
       return definition.family === 'gemini-3';
     }
-    return /^gemini-3(\.|-|$)/.test(resolved);
+    return /^gemini-[34](\.|-|$)/.test(resolved);
   }
 
   const resolved = resolveModel(model);
-  return /^gemini-3(\.|-|$)/.test(resolved);
+  return /^gemini-[34](\.|-|$)/.test(resolved);
 }
 
 /**
@@ -644,7 +690,7 @@ export function isCustomModel(
  * @returns True if the model supports modern features like thoughts.
  */
 export function supportsModernFeatures(model: string): boolean {
-  if (isGemini3Model(model)) return true;
+  if (isGemini4Model(model) || isGemini3Model(model)) return true;
   return isCustomModel(model);
 }
 
@@ -694,7 +740,7 @@ export function supportsMultimodalFunctionResponse(
       return definition.features.multimodalToolUse;
     }
   }
-  return /^gemini-3(\.|-|$)/.test(resolved);
+  return /^gemini-[34](\.|-|$)/.test(resolved);
 }
 
 /**

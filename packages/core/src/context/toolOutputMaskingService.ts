@@ -18,12 +18,19 @@ import {
   ASK_USER_TOOL_NAME,
   ENTER_PLAN_MODE_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
+  BATCH_OPS_TOOL_NAME,
+  REPO_MAP_TOOL_NAME,
+  READ_CONTEXT_BUNDLE_TOOL_NAME,
+  CODE_LOGIC_IR_TOOL_NAME,
+  KV_MEMORY_TOOL_NAME,
+  READ_FILE_TOOL_NAME,
 } from '../tools/tool-names.js';
 import { ToolOutputMaskingEvent } from '../telemetry/types.js';
 
-// Tool output masking defaults
-export const DEFAULT_TOOL_PROTECTION_THRESHOLD = 50000;
-export const DEFAULT_MIN_PRUNABLE_TOKENS_THRESHOLD = 30000;
+// Tool output masking defaults — raised for 1M context windows so earlier
+// functionResponse turns are NOT mutated mid-session, preserving Gemini KV Prefix Cache.
+export const DEFAULT_TOOL_PROTECTION_THRESHOLD = 750_000;
+export const DEFAULT_MIN_PRUNABLE_TOKENS_THRESHOLD = 150_000;
 export const DEFAULT_PROTECT_LATEST_TURN = true;
 export const MASKING_INDICATOR_TAG = 'tool_output_masked';
 
@@ -38,6 +45,12 @@ const EXEMPT_TOOLS = new Set([
   ASK_USER_TOOL_NAME,
   ENTER_PLAN_MODE_TOOL_NAME,
   EXIT_PLAN_MODE_TOOL_NAME,
+  BATCH_OPS_TOOL_NAME,
+  REPO_MAP_TOOL_NAME,
+  READ_CONTEXT_BUNDLE_TOOL_NAME,
+  CODE_LOGIC_IR_TOOL_NAME,
+  KV_MEMORY_TOOL_NAME,
+  READ_FILE_TOOL_NAME,
 ]);
 
 export interface MaskingResult {

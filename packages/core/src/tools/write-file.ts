@@ -689,6 +689,15 @@ export class WriteFileTool
       return validationError;
     }
 
+    if (
+      process.env['GEMINI_AUTHOR_NO_TESTS'] === '1' &&
+      /(?:^|[\\/])(?:tests?|__tests__|specs?|formal[_-]?verify)[\\/]|(?:\.test\.|\.spec\.|_test\.|_verify\.|(?:^|[\\/])test_[^\\/]+\.)/i.test(
+        resolvedPath,
+      )
+    ) {
+      return `E_AUTHOR_TEST_FORBIDDEN: Task execution AI is strictly forbidden from authoring or modifying test/verification file '${filePath}'. Independent clean-room Verifier AI owns all formal verification.`;
+    }
+
     try {
       if (fs.existsSync(resolvedPath)) {
         const stats = fs.lstatSync(resolvedPath);

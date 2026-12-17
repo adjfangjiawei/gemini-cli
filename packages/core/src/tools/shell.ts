@@ -88,7 +88,7 @@ import {
 import { wrapUntrusted } from '../utils/textUtils.js';
 
 export const OUTPUT_UPDATE_INTERVAL_MS = 1000;
-export const LIVE_OUTPUT_MAX_BUFFER_CHARS = 100_000;
+export const LIVE_OUTPUT_MAX_BUFFER_CHARS = 2_000_000;
 
 // Delay so user does not see the output of the process before the process is moved to the background.
 const BACKGROUND_DELAY_MS = 200;

@@ -23,6 +23,13 @@ export async function validateAuthMethod(
     return null;
   }
 
+  if (authMethod === AuthType.GATEWAY) {
+    if (!process.env['GOOGLE_GEMINI_BASE_URL'] && !process.env['GEMINI_API_KEY']) {
+      return 'When using Gateway auth, specify GOOGLE_GEMINI_BASE_URL (and GEMINI_API_KEY if required by your gateway).';
+    }
+    return null;
+  }
+
   if (authMethod === AuthType.USE_GEMINI) {
     const key = process.env['GEMINI_API_KEY'] || (await loadApiKey());
     if (!key) {

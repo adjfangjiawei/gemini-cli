@@ -274,7 +274,11 @@ export class LoopDetectionService {
 
     this.turnsInCurrentPrompt++;
 
+    // Skip extra short LLM loop-detection API calls by default so we never pollute
+    // API traces with tiny helper calls. Deterministic local hash/repetition checks
+    // remain active. Opt-in via GEMINI_ENABLE_LLM_LOOP_CHECK=1.
     if (
+      process.env['GEMINI_ENABLE_LLM_LOOP_CHECK'] === '1' &&
       this.turnsInCurrentPrompt >= LLM_CHECK_AFTER_TURNS &&
       this.turnsInCurrentPrompt - this.lastCheckTurn >= this.llmCheckInterval
     ) {

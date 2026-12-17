@@ -31,6 +31,11 @@ import { ResourceRegistry } from '../resources/resource-registry.js';
 import { ToolRegistry } from '../tools/tool-registry.js';
 import { LSTool } from '../tools/ls.js';
 import { ReadFileTool } from '../tools/read-file.js';
+import { BatchOpsTool } from '../tools/batch-ops.js';
+import { RepoMapTool } from '../tools/repo-map.js';
+import { ReadContextBundleTool } from '../tools/read-context-bundle.js';
+import { CodeLogicIrTool } from '../tools/code-logic-ir.js';
+import { KvMemoryTool } from '../tools/kv-memory.js';
 import { ReadMcpResourceTool } from '../tools/read-mcp-resource.js';
 import { ListMcpResourcesTool } from '../tools/list-mcp-resources.js';
 import { GrepTool } from '../tools/grep.js';
@@ -484,7 +489,7 @@ export {
   DEFAULT_MEMORY_FILE_FILTERING_OPTIONS,
 };
 
-export const DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD = 40_000;
+export const DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD = 4_000_000;
 
 export class MCPServerConfig {
   constructor(
@@ -4120,6 +4125,21 @@ export class Config implements McpContext, AgentLoopContext {
     );
     maybeRegister(ShellTool, () =>
       registry.registerTool(new ShellTool(this, this.messageBus)),
+    );
+    maybeRegister(BatchOpsTool, () =>
+      registry.registerTool(new BatchOpsTool(this, this.messageBus)),
+    );
+    maybeRegister(RepoMapTool, () =>
+      registry.registerTool(new RepoMapTool(this, this.messageBus)),
+    );
+    maybeRegister(ReadContextBundleTool, () =>
+      registry.registerTool(new ReadContextBundleTool(this, this.messageBus)),
+    );
+    maybeRegister(CodeLogicIrTool, () =>
+      registry.registerTool(new CodeLogicIrTool(this, this.messageBus)),
+    );
+    maybeRegister(KvMemoryTool, () =>
+      registry.registerTool(new KvMemoryTool(this, this.messageBus)),
     );
     maybeRegister(ListBackgroundProcessesTool, () =>
       registry.registerTool(

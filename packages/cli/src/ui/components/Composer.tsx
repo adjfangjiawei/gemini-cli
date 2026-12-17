@@ -28,6 +28,7 @@ import { ConfigInitDisplay } from './ConfigInitDisplay.js';
 import { TodoTray } from './messages/Todo.js';
 import { useComposerStatus } from '../hooks/useComposerStatus.js';
 import { appEvents, AppEvent } from '../../utils/events.js';
+import { StreamingState } from '../types.js';
 
 export const Composer = ({ isFocused = true }: { isFocused?: boolean }) => {
   const uiState = useUIState();
@@ -145,6 +146,7 @@ export const Composer = ({ isFocused = true }: { isFocused?: boolean }) => {
       {uiState.isInputActive && (
         <InputPrompt
           onSubmit={uiActions.handleFinalSubmit}
+          onImmediateSubmit={uiActions.handleImmediateSubmit}
           setBannerVisible={uiActions.setBannerVisible}
           onClearScreen={uiActions.handleClearScreen}
           config={config}
@@ -167,7 +169,9 @@ export const Composer = ({ isFocused = true }: { isFocused?: boolean }) => {
                 : "  Press 'i' for INSERT mode."
               : inputState.shellModeActive
                 ? '  Type your shell command'
-                : '  Type your message or @path/to/file'
+                : uiState.streamingState !== StreamingState.Idle
+                  ? '  Enter: 推入队列 | Alt+M: 立即发送纠偏...'
+                  : '  输入需求 (工程任务自动走5阶段Clean-Room) | /resume pipeline 续接'
           }
           setQueueErrorMessage={uiActions.setQueueErrorMessage}
           streamingState={uiState.streamingState}

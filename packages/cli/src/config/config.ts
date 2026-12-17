@@ -7,6 +7,7 @@
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import process from 'node:process';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execa } from 'execa';
 import { mcpCommand } from '../commands/mcp.js';
@@ -89,6 +90,10 @@ export interface CliArgs {
   worktree?: string;
 
   yolo: boolean | undefined;
+  autonomous?: boolean | undefined;
+  simple?: boolean | undefined;
+  promptFile?: string | undefined;
+  resumePipeline?: boolean | undefined;
   approvalMode: string | undefined;
   policy: string[] | undefined;
   adminPolicy: string[] | undefined;
@@ -320,6 +325,30 @@ export async function parseArguments(
           description: 'Trust the current workspace for this session.',
           default: false,
         })
+        .option('autonomous', {
+          type: 'boolean',
+          description:
+            'Run the full autonomous 5-stage Clean-Room pipeline (auto Dense-IR + Spec + Author [NO_TESTS] + Clean-Room Diff Review + Independent Formal Verification). Auto-enabled for engineering directives unless --simple is passed.',
+          default: false,
+        })
+        .option('simple', {
+          type: 'boolean',
+          description:
+            'Run direct single-session mode (disable automatic 5-stage Clean-Room orchestration).',
+          default: false,
+        })
+        .option('prompt-file', {
+          type: 'string',
+          nargs: 1,
+          description:
+            'Read the prompt from a UTF-8 file (avoids Windows cmd.exe 8191-char limit).',
+        })
+        .option('resume-pipeline', {
+          type: 'boolean',
+          description:
+            'Resume the latest checkpointed autonomous 5-stage Clean-Room pipeline from .gemini/pipeline/latest-state.json.',
+          default: false,
+        })
         .option('worktree', {
           alias: 'w',
           type: 'string',
@@ -529,6 +558,24 @@ export async function parseArguments(
     result = parsed;
     if (result['skip-trust']) {
       process.env['GEMINI_CLI_TRUST_WORKSPACE'] = 'true';
+    }
+    if (result['simple']) {
+      process.env['GEMINI_SIMPLE_MODE'] = '1';
+    }
+    if (result['autonomous']) {
+      process.env['GEMINI_AUTONOMOUS_PIPELINE'] = '1';
+    }
+    if (typeof result['prompt-file'] === 'string' && result['prompt-file'].trim()) {
+      const pf = path.resolve(result['prompt-file'].trim());
+      result['prompt'] = fs.readFileSync(pf, 'utf8');
+    }
+    // Zero-config gateway model default: default to gemini-4-carbon when custom gateway is set
+    if (
+      process.env['GOOGLE_GEMINI_BASE_URL'] &&
+      !result['model'] &&
+      !process.env['GEMINI_MODEL']
+    ) {
+      process.env['GEMINI_MODEL'] = 'gemini-4-carbon';
     }
   } catch (e) {
     const msg = getErrorMessage(e);
@@ -835,8 +882,17 @@ export async function loadCliConfig(
     );
   }
 
-  // Force approval mode to default if the folder is not trusted.
-  if (!trustedFolder && approvalMode !== ApprovalMode.DEFAULT) {
+  // Force approval mode to default if the folder is not trusted, unless the user
+  // explicitly passed --yolo / --approval-mode on the CLI or set GEMINI_TRUST_WORKSPACE=1.
+  const explicitCliApproval =
+    Boolean(argv.yolo) ||
+    Boolean(argv.approvalMode) ||
+    process.env['GEMINI_TRUST_WORKSPACE'] === '1';
+  if (
+    !trustedFolder &&
+    !explicitCliApproval &&
+    approvalMode !== ApprovalMode.DEFAULT
+  ) {
     debugLogger.warn(
       `Approval mode overridden to "default" because the current folder is not trusted.`,
     );
@@ -862,11 +918,12 @@ export async function loadCliConfig(
   // -p/--prompt forces non-interactive (headless) mode
   // -i/--prompt-interactive forces interactive mode with an initial prompt
   const interactive =
-    !!argv.promptInteractive ||
-    !!argv.acp ||
-    !!argv.experimentalAcp ||
-    (!isHeadlessMode({ prompt: argv.prompt, query: argv.query }) &&
-      !argv.isCommand);
+    !argv.resumePipeline &&
+    (!!argv.promptInteractive ||
+      !!argv.acp ||
+      !!argv.experimentalAcp ||
+      (!isHeadlessMode({ prompt: argv.prompt, query: argv.query }) &&
+        !argv.isCommand));
 
   const allowedTools = argv.allowedTools || settings.tools?.allowed || [];
 

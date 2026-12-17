@@ -543,6 +543,12 @@ export class Scheduler {
       }
 
       // If the first tool is parallelizable, batch all contiguous parallelizable tools.
+      // Also allow contiguous edit/write calls targeting DISTINCT file paths to execute
+      // concurrently in one wave (WriteFile/Edit already use per-path locks).
+      const getEditTargetPath = (req: ToolCallRequestInfo): string | undefined => {
+        const p = req.args?.['file_path'];
+        return typeof p === 'string' && p.trim() ? p.trim().toLowerCase() : undefined;
+      };
       if (isParallelizable(next.request)) {
         while (this.state.queueLength > 0) {
           const peeked = this.state.peekQueue();
@@ -550,6 +556,21 @@ export class Scheduler {
             this.state.dequeue();
           } else {
             break;
+          }
+        }
+      } else {
+        const firstPath = getEditTargetPath(next.request);
+        if (firstPath) {
+          const seenPaths = new Set<string>([firstPath]);
+          while (this.state.queueLength > 0) {
+            const peeked = this.state.peekQueue();
+            const nextPath = peeked ? getEditTargetPath(peeked.request) : undefined;
+            if (peeked && nextPath && !seenPaths.has(nextPath)) {
+              seenPaths.add(nextPath);
+              this.state.dequeue();
+            } else {
+              break;
+            }
           }
         }
       }

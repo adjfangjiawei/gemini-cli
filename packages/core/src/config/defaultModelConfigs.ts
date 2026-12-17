@@ -55,10 +55,30 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
       extends: 'chat-base',
       modelConfig: {
         generateContentConfig: {
+          maxOutputTokens: 1_048_576,
           thinkingConfig: {
+            includeThoughts: true,
             thinkingLevel: ThinkingLevel.HIGH,
           },
         },
+      },
+    },
+    'gemini-4-carbon': {
+      extends: 'chat-base-3',
+      modelConfig: {
+        model: 'gemini-4-carbon',
+      },
+    },
+    'gemini-4-hydrogen': {
+      extends: 'chat-base-3',
+      modelConfig: {
+        model: 'gemini-4-hydrogen',
+      },
+    },
+    'gemini-4-neon': {
+      extends: 'chat-base-3',
+      modelConfig: {
+        model: 'gemini-4-neon',
       },
     },
     // Because `gemini-2.5-pro` and related model configs are "user-facing"
@@ -342,6 +362,27 @@ export const DEFAULT_MODEL_CONFIGS: ModelConfigServiceConfig = {
   ],
   modelDefinitions: {
     // Concrete Models
+    'gemini-4-carbon': {
+      tier: 'pro',
+      family: 'gemini-3',
+      isPreview: false,
+      isVisible: true,
+      features: { thinking: true, multimodalToolUse: true },
+    },
+    'gemini-4-hydrogen': {
+      tier: 'flash',
+      family: 'gemini-3',
+      isPreview: false,
+      isVisible: true,
+      features: { thinking: true, multimodalToolUse: true },
+    },
+    'gemini-4-neon': {
+      tier: 'pro',
+      family: 'gemini-3',
+      isPreview: false,
+      isVisible: true,
+      features: { thinking: true, multimodalToolUse: true },
+    },
     'gemini-3.1-flash-lite': {
       tier: 'flash-lite',
       family: 'gemini-3',

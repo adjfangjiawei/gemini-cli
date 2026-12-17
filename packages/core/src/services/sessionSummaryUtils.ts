@@ -349,7 +349,8 @@ async function generateAndSaveSummary(
   }
 
   let summary = conversation.summary;
-  if (!summary) {
+  // Avoid firing short background helper LLM calls unless explicitly opted in.
+  if (!summary && process.env['GEMINI_ENABLE_SESSION_SUMMARY_LLM'] === '1') {
     const contentGenerator = config.getContentGenerator();
     if (!contentGenerator) {
       debugLogger.debug(

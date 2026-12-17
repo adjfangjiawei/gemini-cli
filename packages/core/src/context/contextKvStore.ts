@@ -454,6 +454,9 @@ function syncUserDirectivesLedgerFile(
   }
 }
 
+export const STREAMED_WRITE_BLOCK_RE =
+  /<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)<<<END_WRITE_FILE:\s*([^\n>]+?)\s*>>>/g;
+
 export function syncHistoryToKvStore(
   rootDir: string | undefined,
   history: readonly Content[],
@@ -505,7 +508,7 @@ export function syncHistoryToKvStore(
         }
       }
 
-      // 2. Model turns: text plans/blueprints + write_file / batch_ops.writes payloads
+      // 2. Model turns: text plans/blueprints, streamed <<<WRITE_FILE>>> blocks, and write_file / batch_ops.writes payloads
       if (turn.role === 'model') {
         const modelText = turn.parts
           .map((p) => p.text || '')
@@ -522,6 +525,30 @@ export function syncHistoryToKvStore(
               alsoLatestAlias: 'plan:latest',
             });
             archivedCount++;
+          }
+        }
+
+        // Index every streamed <<<WRITE_FILE: path >>> ... <<<END_WRITE_FILE: path >>> block
+        if (modelText.includes('<<<WRITE_FILE:')) {
+          STREAMED_WRITE_BLOCK_RE.lastIndex = 0;
+          let wm: RegExpExecArray | null;
+          while ((wm = STREAMED_WRITE_BLOCK_RE.exec(modelText)) !== null) {
+            const openFp = normalizeRelKeyPath(wm[1]);
+            const closeFp = normalizeRelKeyPath(wm[3]);
+            if (!openFp || openFp !== closeFp) continue;
+            const body = wm[2].replace(/\r?\n$/, '');
+            if (body.length === 0 || body.startsWith('[KV_')) continue;
+            const key = `write:${openFp}@t${i}`;
+            if (!index.entries[key]) {
+              kvPutInIndex(absRoot, index, key, body, {
+                kind: 'write',
+                turn: i,
+                summary: `streamed_write ${openFp}`,
+                tags: ['authoritative-write', 'streamed-write'],
+                alsoLatestAlias: `write:${openFp}@latest`,
+              });
+              archivedCount++;
+            }
           }
         }
 

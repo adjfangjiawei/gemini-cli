@@ -419,10 +419,15 @@ export class LoggingContentGenerator implements ContentGenerator {
         const thoughtsTokens = usageMetadata?.thoughtsTokenCount ?? 0;
         const cachedTokens = usageMetadata?.cachedContentTokenCount ?? 0;
         const totalTokens = usageMetadata?.totalTokenCount ?? 0;
+        const actualThinkingLevel =
+          generationConfig?.thinkingConfig?.thinkingLevel ?? 'UNSET';
+        const activeStage = process.env['GEMINI_ACTIVE_PASS_ID']?.trim() || role;
         const entry = {
           timestamp: new Date().toISOString(),
           role,
+          stage: activeStage,
           model,
+          thinkingLevel: actualThinkingLevel,
           promptId: prompt_id,
           durationMs,
           finishReason,
@@ -441,7 +446,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         };
         fs.appendFileSync(traceFile, JSON.stringify(entry) + '\n', 'utf8');
         process.stderr.write(
-          `[BenchmarkTrace] role=${role} model=${model} in=${promptTokens} (cached=${cachedTokens}) out=${candidatesTokens} thought=${thoughtsTokens} effOut=${candidatesTokens + thoughtsTokens} tools=${calledTools.length}[${calledTools.join(',')}] dur=${durationMs}ms finish=${finishReason}\n`,
+          `[BenchmarkTrace] stage=${activeStage} role=${role} model=${model} thinking=${actualThinkingLevel} in=${promptTokens} (cached=${cachedTokens}) out=${candidatesTokens} thought=${thoughtsTokens} effOut=${candidatesTokens + thoughtsTokens} tools=${calledTools.length}[${calledTools.join(',')}] dur=${durationMs}ms finish=${finishReason}\n`,
         );
       } catch {
         // Never fail API response logging due to trace file errors

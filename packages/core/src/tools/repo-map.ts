@@ -34,6 +34,7 @@ export interface RepoMapParams {
 
 const IGNORED_DIRS = new Set([
   '.git',
+  '.gemini',
   'node_modules',
   'dist',
   'build',
@@ -41,7 +42,6 @@ const IGNORED_DIRS = new Set([
   '.venv',
   '__pycache__',
   'target',
-  '.gcpkg',
   'out',
 ]);
 
@@ -54,6 +54,7 @@ const DEFAULT_SYMBOL_EXTS = new Set([
   '.cc',
   '.cpp',
   '.cxx',
+  '.ixx',
   '.mm',
   '.lua',
   '.ts',
@@ -65,6 +66,9 @@ const DEFAULT_SYMBOL_EXTS = new Set([
   '.go',
   '.yaml',
   '.yml',
+  '.toml',
+  '.cmake',
+  '.sh',
   '.gn',
   '.gni',
 ]);
@@ -136,7 +140,7 @@ function extractSkeleton(ext: string, content: string, includeDeps: boolean): {
       const trimmed = lines[i].trim();
       if (!trimmed || trimmed.startsWith('--')) continue;
       if (includeDeps) {
-        const req = trimmed.match(/(?:require|load_local)\s*\(\s*["']([^"']+)["']\s*\)/);
+        const req = trimmed.match(/require\s*\(\s*["']([^"']+)["']\s*\)/);
         if (req) deps.push(req[1]);
       }
       if (/^(?:local\s+)?function\s+[A-Za-z_][\w.:]*\s*\(/.test(trimmed)) {
@@ -379,7 +383,7 @@ const REPO_MAP_SCHEMA: Record<string, unknown> = {
     },
     max_files: {
       type: 'integer',
-      description: 'Maximum number of files to inspect (default 400, max 5000).',
+      description: 'Maximum number of files to inspect (default 1000, max 5000).',
     },
     include_symbols: {
       type: 'boolean',

@@ -53,6 +53,21 @@ import v8 from 'node:v8';
 import os from 'node:os';
 import dns from 'node:dns';
 import * as path from 'node:path';
+import { Agent as UndiciAgent, setGlobalDispatcher } from 'undici';
+
+// Prevent Node.js built-in undici fetch from locally killing long 500K+ token
+// prefills or 10+ minute deep-thinking SSE streams at the default 300s timeout.
+try {
+  setGlobalDispatcher(
+    new UndiciAgent({
+      headersTimeout: 1_800_000,
+      bodyTimeout: 1_800_000,
+      connectTimeout: 60_000,
+    }),
+  );
+} catch {
+  // ignore if dispatcher already customized by host environment
+}
 import * as fsPromises from 'node:fs/promises';
 import { start_sandbox } from './utils/sandbox.js';
 import { resolveFolderTrustForSandbox } from './utils/sandboxFolderTrust.js';

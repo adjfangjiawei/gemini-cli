@@ -25,10 +25,16 @@ import path from 'node:path';
  */
 
 const FORBIDDEN_AUTHOR_TEST_PATH_RE =
-  /(?:^|[/\\])(?:tests?|__tests__|specs?|formal[-_]?verify)(?:[/\\]|$)|(?:^|[/\\])test_[^/\\]+$|\.(?:test|spec)\.[^/\\]+$|_test\.[^/\\]+$/i;
+  /(?:^|[/\\])(?:tests?|__tests__|__specs__|formal[-_]?verify)(?:[/\\]|$)|(?:^|[/\\])test_[^/\\]+$|\.(?:test|spec)\.[^/\\]+$|_(?:test|verify)\.[^/\\]+$/i;
 
+// Matches complete fenced blocks including empty files AND tolerates minor path
+// formatting differences (e.g. `./src/a.h` vs `src/a.h`) verified after match.
 const WRITE_BLOCK_RE =
-  /<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_WRITE_FILE:\s*\1\s*>>>/g;
+  /<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)<<<END_WRITE_FILE:\s*([^\n>]+?)\s*>>>/g;
+
+function normalizeFencePath(raw: string): string {
+  return raw.trim().replaceAll('\\', '/').replace(/^\.\//, '');
+}
 
 export interface MaterializedFileInfo {
   relPath: string;
@@ -82,13 +88,22 @@ function writeValidatedBlock(
   }
 
   fs.mkdirSync(path.dirname(absTarget), { recursive: true });
-  const content = body.endsWith('\n') ? body : `${body}\n`;
-  fs.writeFileSync(absTarget, content, 'utf8');
+  // Strip single trailing newline that precedes <<<END_WRITE_FILE>>> while preserving empty files
+  const normalizedBody = body.replace(/\r?\n$/, '');
+  const content =
+    normalizedBody.length === 0
+      ? ''
+      : normalizedBody.endsWith('\n')
+        ? normalizedBody
+        : `${normalizedBody}\n`;
+  const tmpTarget = `${absTarget}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpTarget, content, 'utf8');
+  fs.renameSync(tmpTarget, absTarget);
   return {
     written: {
       relPath: rawRel,
       absPath: absTarget,
-      lines: content.split(/\r?\n/).length - 1,
+      lines: content.length === 0 ? 0 : content.split(/\r?\n/).length - 1,
       bytes: Buffer.byteLength(content, 'utf8'),
     },
   };
@@ -122,8 +137,13 @@ export class StreamingIncrementalMaterializer {
     let m: RegExpExecArray | null;
 
     while ((m = WRITE_BLOCK_RE.exec(this.buffer)) !== null) {
+      const openNorm = normalizeFencePath(m[1]);
+      const closeNorm = normalizeFencePath(m[3]);
+      if (!openNorm || openNorm !== closeNorm) {
+        continue;
+      }
       lastEnd = WRITE_BLOCK_RE.lastIndex;
-      const res = writeValidatedBlock(m[1], m[2], this.absRoot, noTests);
+      const res = writeValidatedBlock(openNorm, m[2], this.absRoot, noTests);
       if (res.written) {
         this.writtenList.push(res.written);
         newlyWritten.push(res.written);
@@ -141,12 +161,15 @@ export class StreamingIncrementalMaterializer {
   finalize(): StreamingMaterializeResult {
     // One final sweep in case the closing fence had no trailing newline
     this.feed('\n');
-    const unclosedMatch = this.buffer.match(/<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>/);
+    const allOpen = Array.from(
+      this.buffer.matchAll(/<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>/g),
+    );
+    const lastUnclosed = allOpen.length > 0 ? allOpen[allOpen.length - 1] : null;
     return {
       written: [...this.writtenList],
       rejected: [...this.rejectedList],
-      hasUnclosedBlock: Boolean(unclosedMatch),
-      unclosedPath: unclosedMatch ? unclosedMatch[1].trim() : undefined,
+      hasUnclosedBlock: Boolean(lastUnclosed),
+      unclosedPath: lastUnclosed ? normalizeFencePath(lastUnclosed[1]) : undefined,
     };
   }
 }

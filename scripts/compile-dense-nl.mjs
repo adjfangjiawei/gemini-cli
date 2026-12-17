@@ -11,7 +11,7 @@
  * logic specs with zero runtime latency and zero extra API calls!
  *
  * Usage:
- *   GOOGLE_GEMINI_BASE_URL=https://api.codekey.ai GEMINI_API_KEY=... \
+ *   GOOGLE_GEMINI_BASE_URL=https://your-gateway.example GEMINI_API_KEY=... \
  *   node scripts/compile-dense-nl.mjs --root <dir> --globs "src/a.c,src/b.h" [--model gemini-4-hydrogen] [--batch-bytes 180000]
  */
 

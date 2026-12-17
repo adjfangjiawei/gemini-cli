@@ -35,26 +35,26 @@ export interface ReadContextBundleParams {
   max_total_bytes?: number;
 }
 
-const DEFAULT_MAX_FILES = 200;
+const DEFAULT_MAX_FILES = 400;
 const DEFAULT_MAX_TOTAL_BYTES = 4_000_000; // 4 MB full-context bundle
 
 function extractLocalDeps(filePath: string, content: string, workspaceRoot: string): string[] {
   const dir = path.dirname(filePath);
   const candidates: string[] = [];
 
-  // C/C++ #include "..."
+  // C/C++ #include "..." (check relative to file dir, workspace root, include/, and src/)
   for (const m of content.matchAll(/^#\s*include\s+"([^"]+)"/gm)) {
     const inc = m[1];
     candidates.push(path.resolve(dir, inc));
     candidates.push(path.resolve(workspaceRoot, inc));
+    candidates.push(path.resolve(workspaceRoot, 'include', inc));
+    candidates.push(path.resolve(workspaceRoot, 'src', inc));
   }
-  // Lua load_local("...") / require("...")
-  for (const m of content.matchAll(/load_local\s*\(\s*["']([^"']+)["']\s*\)/g)) {
-    candidates.push(path.resolve(dir, m[1]));
-  }
+  // Lua require("...")
   for (const m of content.matchAll(/require\s*\(\s*["']([a-zA-Z0-9_./-]+)["']\s*\)/g)) {
     const modPath = m[1].replaceAll('.', '/') + '.lua';
     candidates.push(path.resolve(workspaceRoot, 'lua', modPath));
+    candidates.push(path.resolve(workspaceRoot, modPath));
     candidates.push(path.resolve(dir, modPath));
   }
   // TS/JS relative imports
@@ -126,7 +126,15 @@ class ReadContextBundleToolInvocation extends BaseToolInvocation<
           nodir: true,
           absolute: true,
           windowsPathsNoEscape: true,
-          ignore: ['**/node_modules/**', '**/.git/**', '**/.gcpkg/**'],
+          ignore: [
+            '**/node_modules/**',
+            '**/.git/**',
+            '**/.gemini/**',
+            '**/build/**',
+            '**/dist/**',
+            '**/out/**',
+            '**/target/**',
+          ],
         });
         matches.sort();
         for (const m of matches) {
@@ -201,7 +209,7 @@ class ReadContextBundleToolInvocation extends BaseToolInvocation<
 }
 
 const READ_CONTEXT_BUNDLE_DESCRIPTION =
-  'Reads multiple complete source files in ONE shot from explicit entry_files and/or glob patterns, optionally auto-following local #include / require / load_local / import dependencies up to follow_deps_depth (default 1). Returns all complete files merged with clear === FILE === boundaries so you swallow full module context in 1 turn instead of fragmented single-file reads.';
+  'Reads multiple complete source files in ONE shot from explicit entry_files and/or glob patterns, optionally auto-following local #include / require / import dependencies up to follow_deps_depth (default 1). Returns all complete files merged with clear === FILE === boundaries so you swallow full module context in 1 turn instead of fragmented single-file reads.';
 
 const READ_CONTEXT_BUNDLE_SCHEMA: Record<string, unknown> = {
   type: 'object',

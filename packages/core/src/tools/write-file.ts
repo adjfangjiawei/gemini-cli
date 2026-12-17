@@ -691,7 +691,7 @@ export class WriteFileTool
 
     if (
       process.env['GEMINI_AUTHOR_NO_TESTS'] === '1' &&
-      /(?:^|[\\/])(?:tests?|__tests__|specs?|formal[_-]?verify)[\\/]|(?:\.test\.|\.spec\.|_test\.|_verify\.|(?:^|[\\/])test_[^\\/]+\.)/i.test(
+      /(?:^|[\\/])(?:tests?|__tests__|__specs__|formal[_-]?verify)(?:[\\/]|$)|(?:\.test\.|\.spec\.|_test\.|_verify\.|(?:^|[\\/])test_[^\\/]+\.)/i.test(
         resolvedPath,
       )
     ) {

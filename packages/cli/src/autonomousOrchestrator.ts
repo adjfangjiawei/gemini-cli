@@ -793,7 +793,7 @@ async function writeLiveStatusDashboard(
           const hitPct = pTok > 0 ? `${Math.round((cTok / pTok) * 100)}%` : '0%';
           const stage = String(r['stage'] ?? r['role'] ?? 'main');
           const model = String(r['model'] ?? '');
-          const lvl = String(r['thinkingLevel'] ?? 'HIGH');
+          const lvl = String(r['thinkingLevel'] ?? 'UNSET');
           const fin = String(r['finishReason'] ?? '-');
           traceRows.push(
             `| ${i + 1} | \`${stage}\` | ${model} | ${lvl} | ${pTok.toLocaleString()} | ${cTok.toLocaleString()} (${hitPct}) | ${oTok.toLocaleString()} | ${durS}s | ${fin} |`,
@@ -1251,6 +1251,7 @@ export async function runAutonomousPipeline(
           );
         } catch (err) {
           if (err instanceof ImmediateSteerInterrupt) {
+            steer.consumeImmediate();
             state.steeringLog.push(err.steerMessage);
             await savePipelineState(rootDir, state);
             steer.emit('steer', '[AutoPipeline:stage1] Re-running Stage-1 Spec with your immediate correction...');
@@ -1273,36 +1274,60 @@ export async function runAutonomousPipeline(
     }
 
     let authorSessionInitialized = false;
+    let milestonesInCurrentEpoch = 0;
+    const EPOCH_MAX_MILESTONES = Math.max(
+      2,
+      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '5') || 5,
+    );
+    const EPOCH_PROMPT_TOKEN_THRESHOLD = 550_000;
+
     const runAuthorPass = async (
       passId: string,
       promptText: string,
-      forceReset = false,
+      opts: { forceReset?: boolean; deepThinkPhases?: number } = {},
     ) => {
       const client = config.getGeminiClient();
+      const forceReset = Boolean(opts.forceReset);
       if (forceReset || !authorSessionInitialized) {
         await client.resetChat();
         authorSessionInitialized = true;
+        milestonesInCurrentEpoch = 0;
       }
+      const effectiveDeepThink =
+        opts.deepThinkPhases !== undefined
+          ? opts.deepThinkPhases
+          : Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '2');
       steer.emit(
         'stage',
-        `[AutoPipeline:author:${passId}] Launching Author Pass (NO_TESTS=1, DeepThink=${process.env['GEMINI_DEEP_THINK_PHASES']}, KV-Prefix=${forceReset ? 'FRESH' : 'CONTINUOUS'}, KV-Memory=ON)...`,
+        `[AutoPipeline:author:${passId}] Launching Author Pass (NO_TESTS=1, DeepThink=${effectiveDeepThink}, KV-Prefix=${forceReset ? 'CLEAN_EPOCH' : 'CONTINUOUS'}, KV-Memory=ON)...`,
       );
       process.env['GEMINI_ACTIVE_PASS_ID'] = passId;
+      const stepAc = steer.createStepAbortController();
       await runNonInteractive({
         config,
         settings,
         input: promptText,
         prompt_id: `${prompt_id}-${passId}`,
+        externalAbortSignal: stepAc.signal,
+        deepThinkPhasesOverride: opts.deepThinkPhases,
       });
     };
+
+    const STANDARD_SYSTEM_HEADERS = new Set([
+      'assert.h', 'ctype.h', 'errno.h', 'fcntl.h', 'float.h', 'inttypes.h',
+      'limits.h', 'math.h', 'pthread.h', 'signal.h', 'stdarg.h', 'stdbool.h',
+      'stddef.h', 'stdint.h', 'stdio.h', 'stdlib.h', 'string.h', 'strings.h',
+      'time.h', 'unistd.h', 'windows.h', 'winsock2.h', 'ws2tcpip.h',
+    ]);
 
     const authorRulesBlock = [
       `## MANDATORY AUTHOR EXECUTION RULES`,
       `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets from the bottom up. NEVER write a throwaway demo entry point or temporary simplified build file just to iterate later—each layer builds its own real permanent target cleanly and NEVER rewrites finished lower layers!`,
-      `2. **PACED HIGH-DEPTH STREAMING WRITES (1–2 PRIMARY FILES/TURN, ZERO SHORT CALLS)**: NEVER cram too many files into one generation turn and NEVER pack large files into \`batch_ops({ writes: [...] })\` JSON (it stalls SSE server buffering!). Stream **AT MOST 1–2 primary files per turn** directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (flushed LIVE to disk during streaming; if more files remain in this milestone, continue seamlessly on the warm KV-cached session), then run the consolidated module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
-      `3. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
-      `4. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification and ZERO low-density boilerplate padding.`,
-      `5. **REAL BUILD GATE**: Build/verify this layer's real target(s) with the local toolchain and resolve all errors before finishing this milestone.`,
+      `2. **COMPRESSED LOGIC FOR ANALYSIS, RAW SOURCE ONLY ON BACKTRACK**: Analyze existing architecture globally from the High-Density Compressed Logic Representation in context; only load verbatim L2 raw source (via \`read_context_bundle\` / \`batch_ops.reads\` / \`kv_memory\`) for specific files you are directly editing or coupling against.`,
+      `3. **PACED HIGH-DEPTH STREAMING WRITES (1–2 PRIMARY FILES/TURN, ZERO SHORT CALLS)**: NEVER cram too many files into one generation turn and NEVER pack large files into \`batch_ops({ writes: [...] })\` JSON (it stalls SSE server buffering!). Stream **AT MOST 1–2 primary files per turn** directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (flushed LIVE to disk during streaming; if more files remain in this milestone, continue seamlessly on the warm KV-cached session), then run the consolidated module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
+      `4. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
+      `5. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification and ZERO low-density boilerplate padding.`,
+      `6. **REAL BUILD GATE**: Build/verify this layer's real target(s) with the local toolchain and resolve all errors before finishing this milestone.`,
     ].join('\n');
 
     for (let idx = 0; idx < state.milestones.length; idx++) {
@@ -1315,49 +1340,77 @@ export async function runAutonomousPipeline(
       await absorbPendingSteering();
       if (steer.isUserCancelled()) break;
 
-      let authorPrompt: string;
-      if (!authorSessionInitialized) {
-        // First Author pass in this process: load the full immutable Turn-0 KV prefix
-        // (Env + Stage-1 Spec + User Requirement + up to 1.6MB full workspace context if resuming).
-        const curSnap = await buildCompressedWorkspaceSnapshot(
-          rootDir,
-          `CURRENT_STATE_BEFORE_${ms.id}`,
-          1_600_000,
+      // Epoch-Based Compressed Representation Refresh:
+      // Within an Epoch (up to EPOCH_MAX_MILESTONES and <550K prompt tokens), keep the exact
+      // immutable KV prefix untouched for 80%-95% KV Prefix Cache hit rate. At an Epoch
+      // boundary, batch-compile new files into L1 High-Density Compressed Logic Representation
+      // and open a Clean Epoch so Author AI always holds the entire repo's lossless logic
+      // without raw source bloat across dozens of milestones.
+      const lastPromptTokens = authorSessionInitialized
+        ? config.getGeminiClient().getChat().getLastPromptTokenCount()
+        : 0;
+      const shouldStartCleanEpoch =
+        !authorSessionInitialized ||
+        milestonesInCurrentEpoch >= EPOCH_MAX_MILESTONES ||
+        lastPromptTokens >= EPOCH_PROMPT_TOKEN_THRESHOLD;
+
+      if (shouldStartCleanEpoch && authorSessionInitialized) {
+        steer.emit(
+          'stage',
+          `[AutoPipeline:stage2:EPOCH] Refreshing full-repo L1 Compressed Logic Representation before ${ms.id} (epochMilestones=${milestonesInCurrentEpoch}, promptTokens=${lastPromptTokens})...`,
         );
-        authorPrompt = [
-          `<preloaded_context>`,
-          `## ENVIRONMENT FACTS\n${envFacts}`,
-          `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
-          curSnap.fileCount > 0
-            ? `## CURRENT CODEBASE CONTEXT (${curSnap.fileCount} files, ${curSnap.totalLines} LOC)\n${curSnap.text}`
-            : `## CURRENT CODEBASE\n(Empty greenfield workspace)`,
-          `</preloaded_context>`,
-          ``,
-          `# ORIGINAL USER REQUIREMENT`,
-          state.input,
-          formatSteeringAddendum(state.steeringLog),
-          ``,
-          `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
-          ms.body,
-          ``,
-          authorRulesBlock,
-        ].join('\n');
-      } else {
-        // Continuous KV-Cached Author Session: DO NOT resetChat() and DO NOT re-dump Stage-1 Spec!
-        // All earlier milestones' full headers, code, and Stage-1 contract remain live in the KV prefix,
-        // maximizing implicit prefix cache hits (80%–95%) and full-context continuity across layers.
-        authorPrompt = [
-          `<preloaded_context>`,
-          `Previous milestone(s) completed cleanly and remain live in your active KV-cached context above.`,
-          `</preloaded_context>`,
-          formatSteeringAddendum(state.steeringLog),
-          ``,
-          `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
-          ms.body,
-          ``,
-          authorRulesBlock,
-        ].join('\n');
+        await syncDenseLogicCache({
+          rootDir,
+          model: helperModel,
+          outDir: state.outDir,
+          traceFile: state.traceFile,
+          stageTag: `stage2-epoch-${ms.id}`,
+          steer,
+          minBytesToInvokeLlm: 12_000,
+        });
+        latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
       }
+
+      const buildAuthorPromptForMilestone = async (freshEpoch: boolean): Promise<string> => {
+        if (freshEpoch) {
+          const curSnap = await buildCompressedWorkspaceSnapshot(
+            rootDir,
+            `CURRENT_STATE_BEFORE_${ms.id}`,
+            1_600_000,
+          );
+          return [
+            `<preloaded_context>`,
+            `## ENVIRONMENT FACTS\n${envFacts}`,
+            `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
+            curSnap.fileCount > 0
+              ? `## CURRENT CODEBASE L1 HIGH-DENSITY COMPRESSED REPRESENTATION (${curSnap.fileCount} files, ${curSnap.totalLines} raw LOC — analyze globally here; backtrack to L2 raw source ONLY for files you directly edit/couple against)\n${curSnap.text}`
+              : `## CURRENT CODEBASE\n(Empty greenfield workspace)`,
+            `</preloaded_context>`,
+            ``,
+            `# ORIGINAL USER REQUIREMENT (VERBATIM — NEVER FORGET)`,
+            state.input,
+            formatSteeringAddendum(state.steeringLog),
+            ``,
+            `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
+            ms.body,
+            ``,
+            authorRulesBlock,
+          ].join('\n');
+        }
+        return [
+          `<preloaded_context>`,
+          `Previous milestone(s) in this Epoch completed cleanly and remain live in your active KV-cached context above.`,
+          `</preloaded_context>`,
+          formatSteeringAddendum(state.steeringLog),
+          ``,
+          `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
+          ms.body,
+          ``,
+          authorRulesBlock,
+        ].join('\n');
+      };
+
+      let authorPrompt = await buildAuthorPromptForMilestone(shouldStartCleanEpoch);
 
       const filesBeforeSet = new Set(
         (await listWorkspaceSourceFiles(rootDir)).map((p) => p.replaceAll('\\', '/')),
@@ -1368,27 +1421,60 @@ export async function runAutonomousPipeline(
         `Stage 2: Milestone ${ms.id} (${idx + 1}/${state.milestones.length}) — ${ms.title} [Plan -> Anti-Demo Critique -> Stream 1-2 Files -> Build]`,
         latestIrStats,
       );
-      await runAuthorPass(`milestone-${ms.id}`, authorPrompt);
 
-      // If user sent an Alt+M immediate steer during this milestone, run a targeted course-correction pass!
+      // Run milestone with full live Alt+M immediate steer preemption support
+      let milestoneExecuted = false;
+      let nextPassForceReset = shouldStartCleanEpoch;
+      let nextPassDeepThink: number | undefined = undefined;
+      while (!milestoneExecuted) {
+        try {
+          await runAuthorPass(`milestone-${ms.id}`, authorPrompt, {
+            forceReset: nextPassForceReset,
+            deepThinkPhases: nextPassDeepThink,
+          });
+          milestoneExecuted = true;
+        } catch (err) {
+          if (err instanceof ImmediateSteerInterrupt) {
+            steer.consumeImmediate();
+            state.steeringLog.push(err.steerMessage);
+            await savePipelineState(rootDir, state);
+            steer.emit(
+              'steer',
+              `[AutoPipeline:stage2:${ms.id}] Interrupted by Alt+M -> applying immediate course-correction now...`,
+            );
+            const chatEmpty = config.getGeminiClient().getHistory().length === 0;
+            authorPrompt = `${await buildAuthorPromptForMilestone(chatEmpty)}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${err.steerMessage}\nApply this correction cleanly across the active component and re-verify compilation.`;
+            nextPassForceReset = chatEmpty;
+            nextPassDeepThink = 0;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      // If user sent an Alt+M immediate steer right as the pass finished, apply it immediately
       const { imm } = await absorbPendingSteering();
       if (imm) {
         await runAuthorPass(
           `milestone-${ms.id}-steer`,
           `${authorPrompt}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${imm}\nApply this correction across all relevant files in ONE consolidated batch and re-verify compilation.`,
+          { deepThinkPhases: 0 },
         );
       }
 
       // Deterministic Milestone Completion Gate:
       // 1. Verify expected source files named in ms.body actually exist on disk.
       // 2. Verify every CMake --target <name> specified in ms.body actually produced its compiled artifact in build/.
-      // 3. If anything is missing, run up to 2 automatic remediation passes instead of silently advancing!
+      // 3. If anything is missing, run up to 2 automatic remediation passes (skipping 2-phase read-only DeepThink!).
       const checkMilestoneGate = async (): Promise<{ ok: boolean; reasons: string[] }> => {
         const reasons: string[] = [];
         const currentFiles = (await listWorkspaceSourceFiles(rootDir)).map((p) =>
           p.replaceAll('\\', '/'),
         );
-        const basenames = new Set(currentFiles.map((p) => path.posix.basename(p)));
+        const relSet = new Set(currentFiles.map((p) => p.toLowerCase()));
+        const basenames = new Set(
+          currentFiles.map((p) => path.posix.basename(p).toLowerCase()),
+        );
 
         if (currentFiles.length === 0) {
           reasons.push('Workspace has 0 source files.');
@@ -1398,17 +1484,41 @@ export async function runAutonomousPipeline(
           );
         }
 
-        // Check code-named source filenames referenced in milestone body (e.g. `status.h`, `types.cpp`)
-        const expectedNames = new Set<string>();
-        const fileTokenRe = /`([A-Za-z0-9_.-]+\.(?:h|hpp|hh|c|cc|cpp|cxx|rs|go|ts|py|lua))`/g;
+        // Check code-named source filenames/paths referenced in milestone body (e.g. `include/pkg/status.h` or `status.h`)
+        const expectedTokens = new Set<string>();
+        const fileTokenRe =
+          /`([A-Za-z0-9_./-]+\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|ixx|rs|go|ts|tsx|js|py|lua))`/g;
         let fm: RegExpExecArray | null;
         while ((fm = fileTokenRe.exec(ms.body)) !== null) {
-          expectedNames.add(fm[1]);
+          const tok = fm[1].replaceAll('\\', '/').replace(/^\.\//, '');
+          const base = path.posix.basename(tok).toLowerCase();
+          if (
+            tok.startsWith('/') ||
+            tok.startsWith('sys/') ||
+            tok.startsWith('linux/') ||
+            tok.startsWith('netinet/') ||
+            tok.startsWith('arpa/') ||
+            STANDARD_SYSTEM_HEADERS.has(base)
+          ) {
+            continue;
+          }
+          expectedTokens.add(tok);
         }
-        const missingNames = [...expectedNames].filter((n) => !basenames.has(n));
+        const missingNames = [...expectedTokens].filter((tok) => {
+          const lower = tok.toLowerCase();
+          if (tok.includes('/')) {
+            if (relSet.has(lower)) return false;
+            // Also allow suffix match (e.g. `pkg/status.h` matching `include/pkg/status.h`)
+            for (const f of relSet) {
+              if (f.endsWith(`/${lower}`)) return false;
+            }
+            return true;
+          }
+          return !basenames.has(lower);
+        });
         if (missingNames.length > 0) {
           reasons.push(
-            `Missing ${missingNames.length}/${expectedNames.size} milestone source file(s): ${missingNames.join(', ')}`,
+            `Missing ${missingNames.length}/${expectedTokens.size} milestone source file(s): ${missingNames.join(', ')}`,
           );
         }
 
@@ -1424,16 +1534,21 @@ export async function runAutonomousPipeline(
           const builtFiles = fsSync.existsSync(buildDir)
             ? glob.sync('**/*', { cwd: buildDir, nodir: true })
             : [];
-          const builtBasenames = new Set(
-            builtFiles.map((b) => path.posix.basename(b.replaceAll('\\', '/'))),
+          const builtBasenames = builtFiles.map((b) =>
+            path.posix.basename(b.replaceAll('\\', '/')),
           );
+          const builtSet = new Set(builtBasenames);
           const missingTargets = [...requiredTargets].filter(
             (t) =>
-              !builtBasenames.has(`lib${t}.a`) &&
-              !builtBasenames.has(`${t}.a`) &&
-              !builtBasenames.has(`${t}.lib`) &&
-              !builtBasenames.has(t) &&
-              !builtBasenames.has(`${t}.exe`),
+              !builtSet.has(`lib${t}.a`) &&
+              !builtSet.has(`${t}.a`) &&
+              !builtSet.has(`${t}.lib`) &&
+              !builtSet.has(`lib${t}.so`) &&
+              !builtSet.has(`lib${t}.dylib`) &&
+              !builtSet.has(`${t}.dll`) &&
+              !builtSet.has(t) &&
+              !builtSet.has(`${t}.exe`) &&
+              !builtBasenames.some((bn) => bn.startsWith(`lib${t}.so.`)),
           );
           if (missingTargets.length > 0) {
             reasons.push(
@@ -1462,7 +1577,9 @@ export async function runAutonomousPipeline(
           ``,
           `Complete EVERY missing file for ${ms.id} right now via \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (do NOT re-emit already completed files unless fixing a compile error), then compile the required target(s) using the local compiler (on Windows host use \`wsl -e bash -lc "cd <wsl_root> && ..."\`) until all artifacts exist under \`build/\` with ZERO errors.`,
         ].join('\n');
-        await runAuthorPass(`milestone-${ms.id}-remediate-${retry}`, remediationPrompt);
+        await runAuthorPass(`milestone-${ms.id}-remediate-${retry}`, remediationPrompt, {
+          deepThinkPhases: 0,
+        });
         gate = await checkMilestoneGate();
       }
       if (!gate.ok) {
@@ -1471,11 +1588,12 @@ export async function runAutonomousPipeline(
         );
       }
 
+      milestonesInCurrentEpoch++;
       state.completedMilestones.push(ms.id);
       await savePipelineState(rootDir, state);
 
       // Keep the human-inspectable compressed representation continuously up-to-date!
-      // Triggers a batched LLM Semantic Dense-IR compile call ONLY once >=60KB of
+      // Triggers a batched LLM Semantic Dense-IR compile call ONLY once >=35KB of
       // uncompiled source accumulates (zero short calls), and mirrors every file immediately.
       const irSync = await syncDenseLogicCache({
         rootDir,
@@ -1503,7 +1621,7 @@ export async function runAutonomousPipeline(
       );
     }
 
-    // ── STAGE 3: Clean-Room Adversarial BEFORE/AFTER Diff Review ──
+    // ── STAGE 3: Clean-Room BEFORE/AFTER Requirement-Compliance Diff Review (ALL prior chat stripped) ──
     const maxReviewRounds = Math.max(
       1,
       Number(process.env['GEMINI_CLEANROOM_MAX_REVIEW_ROUNDS'] || '2') || 2,
@@ -1515,6 +1633,12 @@ export async function runAutonomousPipeline(
         await absorbPendingSteering();
         if (steer.isUserCancelled()) break;
 
+        await writeLiveStatusDashboard(
+          rootDir,
+          state,
+          `Stage 3: Clean-Room BEFORE/AFTER Diff Review (Round ${round}/${maxReviewRounds})`,
+          latestIrStats,
+        );
         await syncDenseLogicCache({
           rootDir,
           model: helperModel,
@@ -1524,6 +1648,7 @@ export async function runAutonomousPipeline(
           steer,
           minBytesToInvokeLlm: 8_000,
         });
+        latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
         afterSnap = await buildCompressedWorkspaceSnapshot(rootDir, 'AFTER');
         await fs.writeFile(
           path.join(state.outDir, `after-dense-ir-r${round}.md`),
@@ -1532,14 +1657,19 @@ export async function runAutonomousPipeline(
         );
 
         const stage3System = [
-          'You are Stage-3 Clean-Room Adversarial Principal Reviewer.',
-          'ALL prior author chat history has been stripped. You see ONLY User Requirements, Stage-1 Formal Spec, BEFORE Compressed Logic IR, and AFTER Compressed Logic IR.',
-          '**GATE #1 — ANTI-DEMO ARCHITECTURAL DEPTH & PRODUCTION COMPLETENESS (EVALUATE FIRST, BEFORE HUNTING SMALL BUGS!):**',
-          'Before checking localized defects, judge whether EVERY component and file is a genuine, full-depth production implementation rather than a compressed "demo / toy textbook / homework sketch" wrapper. Treat ANY component that omits real lifecycle/reclamation/eviction/recovery paths, substitutes naive coarse shortcuts for real scalable/concurrent mechanics, collapses distinct architectural concerns into a thin pass-through stub, or fails to realize the full production capability inventory (`C1..Cm`) as an INSTANT `REVIEW_VERDICT: FAIL` — EVEN IF IT COMPILES CLEANLY!',
-          '**GATE #2 — CORRECTNESS, INVARIANTS & EDGE CASES:**',
-          'After Gate #1, adversarially audit EVERY subsystem for: (1) missing requirements or broken invariants (`I1..Ik`), (2) stubs/TODOs/placeholders, (3) low-density boilerplate padding, and (4) unhandled boundary conditions, failure modes, resource/concurrency hazards, or edge cases (`E1..Ek`).',
-          'Any demo-grade oversimplification, lazy shortcut, or missing boundary guard is a MANDATORY defect requiring FAIL.',
-          'End with an explicit final line: `REVIEW_VERDICT: PASS` or `REVIEW_VERDICT: FAIL`.',
+          'You are Stage-3 Clean-Room Adversarial Requirement-Compliance Reviewer.',
+          'ALL prior author chat history has been completely stripped. You see ONLY:',
+          '  1. Complete User Requirements & Steering Directives,',
+          '  2. Stage-1 Formal Specification & Invariants (`I1..Ik`, `P1..Pm`),',
+          '  3. BEFORE Compressed Logic Representation,',
+          '  4. AFTER Compressed Logic Representation.',
+          'Systematically find and report EVERY SINGLE item that does NOT fully satisfy the user requirements or Stage-1 formal invariants, including:',
+          '  (1) Missing, incomplete, or unimplemented requirements/features/capabilities;',
+          '  (2) Violated formal invariants (`I1..Ik`) or forbidden anti-patterns (`P1..Pm`);',
+          '  (3) Stubs, TODOs, placeholders, silent shortcuts, or unhandled boundary/failure conditions (`E1..Ek`);',
+          '  (4) Regressions or unintended behavioral breakage between BEFORE and AFTER.',
+          'Be thorough and evidence-backed (cite exact file paths and logic rules from the compressed representation).',
+          'End with an explicit final line: `REVIEW_VERDICT: PASS` (ONLY if 100% of requirements are satisfied with zero blocking defects) or `REVIEW_VERDICT: FAIL`.',
         ].join('\n');
 
         let reviewText = '';
@@ -1562,6 +1692,7 @@ export async function runAutonomousPipeline(
           reviewText = r.text;
         } catch (err) {
           if (err instanceof ImmediateSteerInterrupt) {
+            steer.consumeImmediate();
             state.steeringLog.push(err.steerMessage);
             await savePipelineState(rootDir, state);
             round--;
@@ -1590,10 +1721,21 @@ export async function runAutonomousPipeline(
           `# CLEAN-ROOM REVIEW DEFECT REMEDIATION (ROUND ${round})`,
           reviewText,
           formatSteeringAddendum(state.steeringLog),
-          `Fix ALL valid defects in consolidated parallel batches (ZERO stubs, NO test files), and re-verify compilation cleanly.`,
+          `Backtrack to verbatim L2 raw source ONLY for the defective files, fix ALL valid requirement gaps/defects in consolidated batches (ZERO stubs, NO test files), and re-verify compilation cleanly.`,
         ].join('\n');
 
-        await runAuthorPass(`review-fix-r${round}`, fixPrompt);
+        await runAuthorPass(`review-fix-r${round}`, fixPrompt, {
+          forceReset: true,
+          deepThinkPhases: 0,
+        });
+      }
+      if (
+        state.reviewVerdict !== 'PASS' &&
+        process.env['GEMINI_ALLOW_REVIEW_FAIL_CONTINUE'] !== '1'
+      ) {
+        throw new Error(
+          `Stage-3 Clean-Room Review finished with REVIEW_VERDICT: ${state.reviewVerdict} after ${maxReviewRounds} round(s). Inspect ${path.join(state.outDir, `stage3-cleanroom-review-r${maxReviewRounds}.md`)} before proceeding.`,
+        );
       }
       state.stage3Done = true;
       await savePipelineState(rootDir, state);
@@ -1606,11 +1748,21 @@ export async function runAutonomousPipeline(
     if (state.stage4Done && fsSync.existsSync(stage4Path)) {
       stage4Text = await fs.readFile(stage4Path, 'utf8');
     } else {
+      await writeLiveStatusDashboard(
+        rootDir,
+        state,
+        'Stage 4: Clean-Room Compressed Formal Verification IR Design',
+        latestIrStats,
+      );
       afterSnap = await buildCompressedWorkspaceSnapshot(rootDir, 'AFTER');
       const stage4System = [
         'You are Stage-4 Clean-Room Formal Verification Designer.',
-        'ALL author chat history has been stripped.',
-        'Design a COMPRESSED FORMAL VERIFICATION LOGIC IR specifying Global Execution Axioms, Positive Proof Gates (`V1..Vk`), Mandatory Negative Counterexample/Mutation Proofs (`N1..Nm`), and Final Verdict Predicate.',
+        'ALL prior author chat history has been completely stripped.',
+        'Given ONLY User Requirements, Stage-1 Formal Specification, AFTER Compressed Logic Representation, and Probed Local Environment Facts, write a COMPRESSED FORMAL VERIFICATION LOGIC IR containing:',
+        '1. Global Execution Axioms (exact binary/library paths, CLI flags, runtime invariants from probed environment facts).',
+        '2. Positive Proof Gates (`V1..Vk`) achieving 1-to-1 coverage of EVERY Stage-1 invariant (`I1..Ik`) and functional contract.',
+        '3. Mandatory Negative Counterexample / Mutation Proofs (`N1..Nm`) covering EVERY forbidden anti-pattern (`P1..Pm`) and proving the verifier catches real defects (never always-green).',
+        '4. Exact Final Verdict Predicate (zero-tolerance exit code 0 iff ALL V1..Vk and N1..Nm pass).',
       ].join('\n');
 
       while (!state.stage4Done) {
@@ -1636,6 +1788,7 @@ export async function runAutonomousPipeline(
           await savePipelineState(rootDir, state);
         } catch (err) {
           if (err instanceof ImmediateSteerInterrupt) {
+            steer.consumeImmediate();
             state.steeringLog.push(err.steerMessage);
             await savePipelineState(rootDir, state);
             continue;
@@ -1646,6 +1799,12 @@ export async function runAutonomousPipeline(
     }
 
     // ── STAGE 5: Clean-Room Materialize & Live Formal Verification Execution ──
+    await writeLiveStatusDashboard(
+      rootDir,
+      state,
+      'Stage 5: Clean-Room Formal Verification Codegen & Live Execution',
+      latestIrStats,
+    );
     const verifyDir = path.join(state.outDir, 'formal-verify');
     const verifyOutDir = path.join(state.outDir, 'verify-run-out');
     await fs.mkdir(verifyOutDir, { recursive: true });
@@ -1681,6 +1840,22 @@ export async function runAutonomousPipeline(
       );
     }
 
+    const resolvePythonExe = (): string => {
+      const candidates =
+        process.platform === 'win32'
+          ? ['python', 'python3', 'py']
+          : ['python3', 'python'];
+      for (const exe of candidates) {
+        const probe = spawnSync(exe, ['--version'], {
+          encoding: 'utf8',
+          timeout: 3000,
+        });
+        if (!probe.error && probe.status === 0) return exe;
+      }
+      return process.platform === 'win32' ? 'python' : 'python3';
+    };
+    const pythonExe = resolvePythonExe();
+
     let verifyExit = 1;
     let verifyOutput = '';
     for (let vRound = 1; vRound <= 2; vRound++) {
@@ -1689,8 +1864,11 @@ export async function runAutonomousPipeline(
         verifyExit = 2;
         break;
       }
-      steer.emit('stage', `[AutoPipeline:stage5:r${vRound}] Executing live formal verification...`);
-      const execRes = spawnSync('python', [entryPy], {
+      steer.emit(
+        'stage',
+        `[AutoPipeline:stage5:r${vRound}] Executing live formal verification (${pythonExe})...`,
+      );
+      const execRes = spawnSync(pythonExe, [entryPy], {
         cwd: rootDir,
         env: { ...process.env, VERIFY_OUT_DIR: verifyOutDir },
         encoding: 'utf8',
@@ -1721,6 +1899,7 @@ export async function runAutonomousPipeline(
           formatSteeringAddendum(state.steeringLog),
           `Fix the REAL production defects in the workspace (Author is PHYSICALLY FORBIDDEN from touching test/verification files), rebuild cleanly, and confirm compilation succeeds.`,
         ].join('\n'),
+        { forceReset: true, deepThinkPhases: 0 },
       );
     }
 

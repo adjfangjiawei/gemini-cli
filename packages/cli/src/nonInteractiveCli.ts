@@ -68,6 +68,8 @@ interface RunNonInteractiveParams {
   input: string;
   prompt_id: string;
   resumedSessionData?: ResumedSessionData;
+  externalAbortSignal?: AbortSignal;
+  deepThinkPhasesOverride?: number;
 }
 
 /**
@@ -88,7 +90,16 @@ export async function runNonInteractive(
     return runNonInteractiveAgentSession(params);
   }
 
-  const { config, settings, input, prompt_id, resumedSessionData } = params;
+  const {
+    config,
+    settings,
+    input,
+    prompt_id,
+    resumedSessionData,
+    externalAbortSignal,
+    deepThinkPhasesOverride,
+  } = params;
+  const isEmbeddedOrchestratorCall = Boolean(externalAbortSignal);
 
   return promptIdContext.run(prompt_id, async () => {
     const consolePatcher = new ConsolePatcher({
@@ -129,6 +140,20 @@ export async function runNonInteractive(
         : null;
 
     const abortController = new AbortController();
+    const handleExternalAbort = () => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(externalAbortSignal?.reason);
+      }
+    };
+    if (externalAbortSignal) {
+      if (externalAbortSignal.aborted) {
+        handleExternalAbort();
+      } else {
+        externalAbortSignal.addEventListener('abort', handleExternalAbort, {
+          once: true,
+        });
+      }
+    }
 
     // Track cancellation state
     let isAborting = false;
@@ -184,6 +209,9 @@ export async function runNonInteractive(
     const handleSigHup = () => triggerAbort('SIGHUP');
 
     const setupCancellation = () => {
+      if (isEmbeddedOrchestratorCall) {
+        return;
+      }
       process.on('SIGINT', handleSigInt);
       process.on('SIGTERM', handleSigTerm);
       process.on('SIGHUP', handleSigHup);
@@ -222,6 +250,12 @@ export async function runNonInteractive(
     };
 
     const cleanupCancellation = () => {
+      if (externalAbortSignal) {
+        externalAbortSignal.removeEventListener('abort', handleExternalAbort);
+      }
+      if (isEmbeddedOrchestratorCall) {
+        return;
+      }
       process.off('SIGINT', handleSigInt);
       process.off('SIGTERM', handleSigTerm);
       process.off('SIGHUP', handleSigHup);
@@ -254,6 +288,7 @@ export async function runNonInteractive(
 
     let errorToHandle: unknown | undefined;
     let scheduler: Scheduler | undefined;
+    const originalThinkingLevel = process.env['GEMINI_THINKING_LEVEL'];
     try {
       consolePatcher.patch();
 
@@ -353,12 +388,14 @@ export async function runNonInteractive(
         });
       }
 
-      const totalDeepThinkPhases = Math.max(
-        0,
-        Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '0') || 0,
-      );
+      const totalDeepThinkPhases =
+        deepThinkPhasesOverride !== undefined
+          ? Math.max(0, deepThinkPhasesOverride)
+          : Math.max(
+              0,
+              Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '0') || 0,
+            );
       let currentDeepThinkPhase = totalDeepThinkPhases > 0 ? 1 : 0;
-      const originalThinkingLevel = process.env['GEMINI_THINKING_LEVEL'];
       const hasPreloadedCtx = input.includes('<preloaded_context>');
       if (totalDeepThinkPhases > 0) {
         process.stderr.write(
@@ -416,6 +453,9 @@ export async function runNonInteractive(
 
         for await (const event of responseStream) {
           if (abortController.signal.aborted) {
+            if (isEmbeddedOrchestratorCall) {
+              throw abortController.signal.reason ?? new Error('Operation cancelled.');
+            }
             handleCancellationError(config, abortExitCode);
           }
 
@@ -839,7 +879,8 @@ export async function runNonInteractive(
           const isTinyTurn =
             toolCallRequests.length <= 2 &&
             totalCallArgChars < 1800 &&
-            responseText.length < 1500;
+            turnReadableText.length < 1500 &&
+            streamMat.written.length === 0;
           consecutiveShortTurns = isTinyTurn ? consecutiveShortTurns + 1 : 0;
 
           if (currentDeepThinkPhase === 1) {
@@ -929,9 +970,6 @@ export async function runNonInteractive(
           ];
           continue;
         } else {
-          if (originalThinkingLevel !== undefined) {
-            process.env['GEMINI_THINKING_LEVEL'] = originalThinkingLevel;
-          }
           if (fatalLoopOrLimitError) {
             throw new Error(
               `Non-interactive turn aborted: ${fatalLoopOrLimitError}`,
@@ -975,6 +1013,12 @@ export async function runNonInteractive(
     } catch (error) {
       errorToHandle = error;
     } finally {
+      // Restore GEMINI_THINKING_LEVEL unconditionally (even on abort or exception)
+      if (originalThinkingLevel === undefined) {
+        delete process.env['GEMINI_THINKING_LEVEL'];
+      } else {
+        process.env['GEMINI_THINKING_LEVEL'] = originalThinkingLevel;
+      }
       // Cleanup cancellation listeners before other cleanup
       cleanupCancellation();
 
@@ -982,13 +1026,23 @@ export async function runNonInteractive(
       consolePatcher.cleanup();
       coreEvents.off(CoreEvent.UserFeedback, handleUserFeedback);
 
-      await runExitCleanup();
+      if (!isEmbeddedOrchestratorCall) {
+        await runExitCleanup();
+      }
     }
 
     if (
       abortController.signal.aborted ||
       isFatalCancellationError(errorToHandle)
     ) {
+      if (isEmbeddedOrchestratorCall) {
+        throw (
+          externalAbortSignal?.reason ??
+          abortController.signal.reason ??
+          errorToHandle ??
+          new Error('Operation cancelled.')
+        );
+      }
       const exitCode = isFatalCancellationError(errorToHandle)
         ? errorToHandle.exitCode
         : abortExitCode;
@@ -996,6 +1050,9 @@ export async function runNonInteractive(
     }
 
     if (errorToHandle) {
+      if (isEmbeddedOrchestratorCall) {
+        throw errorToHandle;
+      }
       handleError(errorToHandle, config);
     }
   });

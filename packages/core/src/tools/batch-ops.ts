@@ -133,6 +133,17 @@ async function runSingleShellCommand(
       } catch {
         // ignore
       }
+      // Guarantee timed-out subprocesses (especially on Windows/WSL) never hang forever
+      setTimeout(() => {
+        if (!settled) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(-1);
+        }
+      }, 3000).unref();
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -141,7 +152,7 @@ async function runSingleShellCommand(
         if (stdout.length > MAX_BATCH_CMD_OUTPUT_CHARS) {
           stdout =
             stdout.slice(0, MAX_BATCH_CMD_OUTPUT_CHARS) +
-            '\n... [stdout truncated at 512KB]';
+            `\n... [stdout truncated at ${Math.round(MAX_BATCH_CMD_OUTPUT_CHARS / 1000)}KB]`;
         }
       }
     });
@@ -152,7 +163,7 @@ async function runSingleShellCommand(
         if (stderr.length > MAX_BATCH_CMD_OUTPUT_CHARS) {
           stderr =
             stderr.slice(0, MAX_BATCH_CMD_OUTPUT_CHARS) +
-            '\n... [stderr truncated at 512KB]';
+            `\n... [stderr truncated at ${Math.round(MAX_BATCH_CMD_OUTPUT_CHARS / 1000)}KB]`;
         }
       }
     });
@@ -266,7 +277,7 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
         }
         if (
           process.env['GEMINI_AUTHOR_NO_TESTS'] === '1' &&
-          /(?:^|[\\/])(?:tests?|__tests__|specs?|formal[_-]?verify)[\\/]|(?:\.test\.|\.spec\.|_test\.|_verify\.|(?:^|[\\/])test_[^\\/]+\.)/i.test(
+          /(?:^|[\\/])(?:tests?|__tests__|__specs__|formal[_-]?verify)(?:[\\/]|$)|(?:\.test\.|\.spec\.|_test\.|_verify\.|(?:^|[\\/])test_[^\\/]+\.)/i.test(
             resolved,
           )
         ) {
@@ -275,7 +286,9 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
         }
         try {
           await fs.mkdir(path.dirname(resolved), { recursive: true });
-          await fs.writeFile(resolved, spec.content, 'utf8');
+          const tmp = `${resolved}.tmp.${process.pid}.${Date.now()}`;
+          await fs.writeFile(tmp, spec.content, 'utf8');
+          await fs.rename(tmp, resolved);
           const lines = spec.content.split('\n').length;
           return `WROTE ${spec.file_path} (${lines} lines, ${Buffer.byteLength(spec.content, 'utf8')} bytes)`;
         } catch (err) {

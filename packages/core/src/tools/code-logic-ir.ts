@@ -39,7 +39,7 @@ export interface CodeLogicIrParams {
 
 const DEFAULT_MAX_FILES = 1500;
 const DEFAULT_MAX_TOTAL_BYTES = 2_000_000;
-const CACHE_SCHEMA_VERSION = 'v2';
+const CACHE_SCHEMA_VERSION = 'v3';
 
 // ---------------------------------------------------------------------------
 // Deterministic Code -> High-Density Formalized Logic IR Compilers
@@ -109,7 +109,7 @@ function foldDataTables(src: string): string {
   const out: string[] = [];
   let i = 0;
   const DATA_LINE_RE =
-    /^\s*(?:(?:0x[0-9a-fA-F]+[uUlL]*|-?\d+[uUlLfF]*|'[^']*'|Z_U[0-9]+\([^)]*\)|[A-Z0-9_]+\([^)]*\))\s*,?\s*)+(?:\},?\s*)*$/;
+    /^\s*(?:(?:0x[0-9a-fA-F]+[uUlL]*|-?\d+[uUlLfF]*|'[^']*'|[A-Z0-9_]+\([^)]*\))\s*,?\s*)+(?:\},?\s*)*$/;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -347,11 +347,11 @@ function compileCLikeLogicIr(raw: string, detail: 'compact' | 'full_logic'): str
       continue;
     }
 
-    // Strip non-semantic C/C++/TS qualifier ceremony
+    // Strip non-semantic qualifier ceremony (NEVER strip identifiers like `local` or `OF`!)
     trimmed = trimmed
       .replace(/\s+/g, ' ')
       .replace(
-        /\b(?:ZEXPORT|ZEXTERN|OF|FAR|local|inline|__inline|__forceinline|constexpr|noexcept|override|final|readonly|public|private|protected)\b\s*/g,
+        /\b(?:inline|__inline|__forceinline|constexpr|noexcept|override|final|readonly|public|private|protected)\b\s*/g,
         '',
       )
       .replace(/\[\[[^\]]+\]\]\s*/g, '')
@@ -582,15 +582,15 @@ function compileFileToLogicIr(
 /**
  * Extracts a 1-line structural summary for homogeneous sibling YAML manifests.
  */
-function summarizePortYamlRow(relPath: string, raw: string): string {
+function summarizeSiblingYamlRow(relPath: string, raw: string): string {
   const getScalar = (key: string): string => {
     const m = raw.match(new RegExp(`^${key}:\\s*["']?([^"'\\n#]+)["']?`, 'm'));
     return m ? m[1].trim() : '';
   };
   const name = getScalar('name') || path.dirname(relPath);
-  const kind = getScalar('kind') || getScalar('layer') || '';
+  const kind = getScalar('kind') || getScalar('type') || getScalar('layer') || '';
   const deps: string[] = [];
-  const depBlock = raw.match(/^deps:\s*\n((?:[ \t]+-.*\n?)*)/m);
+  const depBlock = raw.match(/^(?:deps|dependencies):\s*\n((?:[ \t]+-.*\n?)*)/m);
   if (depBlock) {
     for (const line of depBlock[1].split('\n')) {
       const m = line.match(/-\s*(?:id:\s*)?["']?([^"'\s,}]+)["']?/);
@@ -720,7 +720,15 @@ class CodeLogicIrToolInvocation extends BaseToolInvocation<
             nodir: true,
             absolute: true,
             windowsPathsNoEscape: true,
-            ignore: ['**/node_modules/**', '**/.git/**', '**/.gemini/**'],
+            ignore: [
+              '**/node_modules/**',
+              '**/.git/**',
+              '**/.gemini/**',
+              '**/build/**',
+              '**/dist/**',
+              '**/out/**',
+              '**/target/**',
+            ],
           });
           matches.sort();
           for (const m of matches) addFile(m);
@@ -737,7 +745,15 @@ class CodeLogicIrToolInvocation extends BaseToolInvocation<
           nodir: true,
           absolute: true,
           windowsPathsNoEscape: true,
-          ignore: ['**/node_modules/**', '**/.git/**', '**/.gemini/**'],
+          ignore: [
+            '**/node_modules/**',
+            '**/.git/**',
+            '**/.gemini/**',
+            '**/build/**',
+            '**/dist/**',
+            '**/out/**',
+            '**/target/**',
+          ],
         });
         matches.sort();
         for (const m of matches) addFile(m);
@@ -783,17 +799,18 @@ class CodeLogicIrToolInvocation extends BaseToolInvocation<
       bySha.set(item.sha, list);
     }
 
-    // Group 2: Detect large homogeneous `port.yaml` sibling families (>10 manifests in same port family)
-    const portYamlByFamily = new Map<string, LoadedItem[]>();
+    // Group 2: Detect large homogeneous sibling YAML manifest families (>10 manifests sharing filename & parent prefix)
+    const siblingYamlByFamily = new Map<string, LoadedItem[]>();
     if (foldSiblings) {
       for (const item of items) {
-        if (path.basename(item.rel) === 'port.yaml') {
+        if (item.ext === '.yaml' || item.ext === '.yml') {
           const parts = item.rel.split('/');
-          if (parts.length >= 4 && parts[0] === 'ports') {
-            const familyKey = `${parts[0]}/${parts[1]}`;
-            const list = portYamlByFamily.get(familyKey) ?? [];
+          if (parts.length >= 4) {
+            const base = parts[parts.length - 1];
+            const familyKey = `${parts[0]}/${parts[1]}/${base}`;
+            const list = siblingYamlByFamily.get(familyKey) ?? [];
             list.push(item);
-            portYamlByFamily.set(familyKey, list);
+            siblingYamlByFamily.set(familyKey, list);
           }
         }
       }
@@ -801,15 +818,15 @@ class CodeLogicIrToolInvocation extends BaseToolInvocation<
 
     const foldedYamlSet = new Set<string>();
     const familySummaryBlocks: string[] = [];
-    for (const [familyKey, familyItems] of portYamlByFamily.entries()) {
+    for (const [familyKey, familyItems] of siblingYamlByFamily.entries()) {
       if (familyItems.length <= 10) continue;
       // Keep first 2 exemplars in full Logic IR, fold remaining siblings into 1-line delta rows!
       const exemplars = familyItems.slice(0, 2);
       const folded = familyItems.slice(2);
       for (const f of folded) foldedYamlSet.add(f.rel);
-      const rows = folded.map((f) => summarizePortYamlRow(f.rel, f.raw));
+      const rows = folded.map((f) => summarizeSiblingYamlRow(f.rel, f.raw));
       familySummaryBlocks.push(
-        `=== FOLDED SIBLING MANIFESTS: ${familyKey} (${folded.length} subports; exemplars: ${exemplars.map((e) => e.rel).join(', ')}) ===\n${rows.join('\n')}\n=== END FOLDED MANIFESTS ===`,
+        `=== FOLDED SIBLING MANIFESTS: ${familyKey} (${folded.length} siblings; exemplars: ${exemplars.map((e) => e.rel).join(', ')}) ===\n${rows.join('\n')}\n=== END FOLDED MANIFESTS ===`,
       );
     }
 

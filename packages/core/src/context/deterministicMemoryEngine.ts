@@ -11,10 +11,12 @@ import {
   demoteRawToLogicIr,
   extractTopSymbols,
   isSyntheticInternalUserMessage,
+  kvGetBatch,
   kvList,
   kvPutBatch,
   normalizeRelKeyPath,
   sha256Hex,
+  STREAMED_WRITE_BLOCK_RE,
   syncHistoryToKvStore,
 } from './contextKvStore.js';
 
@@ -177,6 +179,22 @@ function collectSessionTouchMetadata(history: readonly Content[]): {
                 }
               }
             }
+          }
+        }
+      }
+      if (
+        turn.role === 'model' &&
+        typeof part.text === 'string' &&
+        part.text.includes('<<<WRITE_FILE:')
+      ) {
+        STREAMED_WRITE_BLOCK_RE.lastIndex = 0;
+        let wm: RegExpExecArray | null;
+        while ((wm = STREAMED_WRITE_BLOCK_RE.exec(part.text)) !== null) {
+          const openFp = normalizeRelKeyPath(wm[1]);
+          const closeFp = normalizeRelKeyPath(wm[3]);
+          if (openFp && openFp === closeFp) {
+            latestTouchByFile.set(normalizePathKey(openFp), i);
+            writtenFiles.set(openFp, { lastTurn: i, op: 'streamed_write' });
           }
         }
       }
@@ -418,6 +436,32 @@ export function runDeterministicMemoryReclaim(
         }
       }
 
+      if (
+        turn.role === 'model' &&
+        typeof part.text === 'string' &&
+        part.text.includes('<<<WRITE_FILE:')
+      ) {
+        STREAMED_WRITE_BLOCK_RE.lastIndex = 0;
+        const updatedText = part.text.replace(
+          STREAMED_WRITE_BLOCK_RE,
+          (full, openRaw: string, body: string, closeRaw: string) => {
+            const openFp = normalizeRelKeyPath(openRaw);
+            const closeFp = normalizeRelKeyPath(closeRaw);
+            if (!openFp || openFp !== closeFp || body.length <= 800) return full;
+            const latest = latestTouchByFile.get(normalizePathKey(openFp));
+            if (latest !== undefined && latest > i) {
+              stats.supersededFilesEvicted++;
+              const kvKey = `write:${openFp}@t${i}`;
+              return `<<<WRITE_FILE: ${openFp} >>>\n[KV_SUPERSEDED: ${kvKey} -> latest@t${latest} | retrieve: kv_memory(get, ["${kvKey}"])]\n<<<END_WRITE_FILE: ${openFp} >>>`;
+            }
+            return full;
+          },
+        );
+        if (updatedText !== part.text) {
+          turn.parts[j] = { ...part, text: updatedText };
+        }
+      }
+
       if (part.functionResponse) {
         const txt = extractResponseText(part.functionResponse.response);
         if (!txt) continue;
@@ -459,6 +503,41 @@ export function runDeterministicMemoryReclaim(
     if (!turn.parts) continue;
     for (let j = 0; j < turn.parts.length; j++) {
       const part = turn.parts[j];
+      // 3a. Demote cold streamed <<<WRITE_FILE>>> blocks into L1 Dense Logic IR
+      if (
+        turn.role === 'model' &&
+        typeof part.text === 'string' &&
+        part.text.includes('<<<WRITE_FILE:')
+      ) {
+        STREAMED_WRITE_BLOCK_RE.lastIndex = 0;
+        const updatedText = part.text.replace(
+          STREAMED_WRITE_BLOCK_RE,
+          (full, openRaw: string, body: string, closeRaw: string) => {
+            const openFp = normalizeRelKeyPath(openRaw);
+            const closeFp = normalizeRelKeyPath(closeRaw);
+            if (
+              !openFp ||
+              openFp !== closeFp ||
+              body.length < 1500 ||
+              body.trimStart().startsWith('[KV_')
+            ) {
+              return full;
+            }
+            const kvKey = `write:${openFp}@t${i}`;
+            const ir = demoteRawToLogicIr(openFp, body, rootDir);
+            stats.filesDemotedToIr++;
+            const tag =
+              ir.source === 'dense-nl-cache'
+                ? 'DEMOTED_DENSE_LOGIC'
+                : 'DEMOTED_LOGIC_IR';
+            return `=== ${tag}: ${openFp} (kv_raw=${kvKey}) ===\n${ir.text}\n=== END ${tag} ===`;
+          },
+        );
+        if (updatedText !== part.text) {
+          turn.parts[j] = { ...part, text: updatedText };
+        }
+      }
+
       if (!part.functionResponse) continue;
       const txt = extractResponseText(part.functionResponse.response);
       if (!txt || !txt.includes('=== FILE:')) continue;
@@ -502,7 +581,7 @@ export function runDeterministicMemoryReclaim(
     if (!turn.parts) continue;
     for (let j = 0; j < turn.parts.length; j++) {
       const part = turn.parts[j];
-      // 4a. Evict large older write_file bodies (authoritative copy is on disk AND in KV!)
+      // 4a. Evict large older write_file / batch_ops.writes / streamed write blocks (authoritative copy is on disk AND in KV!)
       if (part.functionCall && part.functionCall.name === 'write_file') {
         const args = (part.functionCall.args || {}) as Record<string, unknown>;
         const fp =
@@ -524,6 +603,63 @@ export function runDeterministicMemoryReclaim(
             },
           };
           stats.blocksEvictedToKv++;
+        }
+      } else if (part.functionCall && part.functionCall.name === 'batch_ops') {
+        const args = (part.functionCall.args || {}) as Record<string, unknown>;
+        if (Array.isArray(args['writes'])) {
+          let changed = false;
+          const nextWrites = args['writes'].map((w) => {
+            if (!w || typeof w !== 'object') return w;
+            const obj = w as Record<string, unknown>;
+            const fp =
+              typeof obj['file_path'] === 'string'
+                ? normalizeRelKeyPath(obj['file_path'])
+                : '';
+            const content =
+              typeof obj['content'] === 'string' ? obj['content'] : '';
+            if (fp && content.length > 2500 && !content.startsWith('[KV_')) {
+              changed = true;
+              stats.blocksEvictedToKv++;
+              const kvKey = `write:${fp}@t${i}`;
+              const lines = content.split(/\r?\n/).length;
+              const syms = extractTopSymbols(content, 6).join(',') || '-';
+              return {
+                ...obj,
+                content: `[KV_COLD: ${kvKey} | ${lines}L | sha=${sha256Hex(content).slice(0, 12)} | syms=[${syms}] | retrieve: kv_memory(get, ["${kvKey}"])]`,
+              };
+            }
+            return w;
+          });
+          if (changed) {
+            turn.parts[j] = {
+              ...part,
+              functionCall: {
+                ...part.functionCall,
+                args: { ...args, writes: nextWrites },
+              },
+            };
+          }
+        }
+      } else if (
+        turn.role === 'model' &&
+        typeof part.text === 'string' &&
+        (part.text.includes('=== DEMOTED_DENSE_LOGIC:') ||
+          part.text.includes('=== DEMOTED_LOGIC_IR:'))
+      ) {
+        const updatedText = part.text.replace(
+          DEMOTED_BLOCK_RE,
+          (full, _kind: string, relPath: string, body: string) => {
+            if (body.length < 1800) return full;
+            const norm = normalizeRelKeyPath(relPath);
+            const kvKey = `write:${norm}@t${i}`;
+            const lines = body.split(/\r?\n/).length;
+            const syms = extractTopSymbols(body, 6).join(',') || '-';
+            stats.blocksEvictedToKv++;
+            return `[KV_COLD: ${kvKey} | ${lines}L | syms=[${syms}] | retrieve: kv_memory(get, ["${kvKey}"], mode="ir"|"raw")]`;
+          },
+        );
+        if (updatedText !== part.text) {
+          turn.parts[j] = { ...part, text: updatedText };
         }
       }
       // 4b. Evict large older functionResponse / demoted IR blocks to KV pointers
@@ -651,8 +787,20 @@ export function runDeterministicMemoryReclaim(
   );
   const gitStatusText = queryGitStatusShort(rootDir);
 
-  // Pull pinned `note:*` KV entries + compact KV index catalog directly from disk KV store
+  // Pull pinned `note:*` KV entries (WITH actual verbatim content!) + compact KV index catalog
   const pinnedNotes = rootDir ? kvList(rootDir, { kind: 'note', limit: 40 }) : [];
+  const pinnedNoteValues =
+    rootDir && pinnedNotes.length > 0
+      ? new Map(
+          kvGetBatch(
+            rootDir,
+            pinnedNotes.map((n) => n.key),
+            'raw',
+          )
+            .filter((r) => r.found && typeof r.content === 'string')
+            .map((r) => [r.key, r.content!]),
+        )
+      : new Map<string, string>();
   const kvCatalog = rootDir
     ? kvList(rootDir, { limit: 120 }).filter(
         (e) => !e.aliasOf && e.kind !== 'epoch',
@@ -682,10 +830,18 @@ export function runDeterministicMemoryReclaim(
     ...(pinnedNotes.length > 0
       ? [
           '',
-          '## 3. Pinned Structured KV Notes (`note:*`)',
-          ...pinnedNotes.map(
-            (n) => `- ${n.key} (${n.bytes}B): ${n.summary || '(use kv_memory get)'}`,
-          ),
+          '## 3. Pinned Structured KV Notes (`note:*`, Verbatim Content)',
+          ...pinnedNotes.map((n) => {
+            const val = pinnedNoteValues.get(n.key);
+            if (!val) {
+              return `- ${n.key} (${n.bytes}B): ${n.summary || '(use kv_memory get)'}`;
+            }
+            const clipped =
+              val.length <= 4000
+                ? val
+                : `${val.slice(0, 3500)}\n... [full note at kv_memory(get, ["${n.key}"])]`;
+            return `### ${n.key} (${n.bytes}B)\n${clipped}`;
+          }),
         ]
       : []),
     '',

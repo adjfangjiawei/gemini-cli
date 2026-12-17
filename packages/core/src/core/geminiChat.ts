@@ -1229,8 +1229,12 @@ export class GeminiChat {
           includeThoughts: true,
           thinkingBudget: Number(thinkBudgetEnv),
         };
-      } else if (modelToUse.startsWith('gemini-4') && !config.thinkingConfig) {
+      } else if (modelToUse.startsWith('gemini-4')) {
+        // Always enforce explicit HIGH thinkingLevel on Gemini 4 models (unless
+        // explicitly overridden via GEMINI_THINKING_LEVEL / GEMINI_THINKING_BUDGET)
+        // so gateway requests NEVER drop thinkingLevel to `-` or silently downgrade to MEDIUM.
         config.thinkingConfig = {
+          ...(config.thinkingConfig ?? {}),
           includeThoughts: true,
           thinkingLevel: ThinkingLevel.HIGH,
         };

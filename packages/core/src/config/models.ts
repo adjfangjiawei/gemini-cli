@@ -172,10 +172,13 @@ export function getBackendModelMappings(
   // next-speaker-checker, compression) to an available helper model so internal
   // auxiliary calls never fail with 404/503.
   const helperOverride = process.env['GEMINI_HELPER_MODEL']?.trim();
+  const explicitModel = process.env['GEMINI_MODEL']?.trim();
+  const isCustomGateway = Boolean(process.env['GOOGLE_GEMINI_BASE_URL']?.trim());
   const effectiveHelper =
     helperOverride ||
-    (process.env['GOOGLE_GEMINI_BASE_URL'] &&
-    (process.env['GEMINI_MODEL']?.startsWith('gemini-4') ||
+    (isCustomGateway &&
+    (!explicitModel ||
+      explicitModel.startsWith('gemini-4') ||
       process.argv.some((a) => a.startsWith('gemini-4')))
       ? GEMINI_4_HYDROGEN_MODEL
       : undefined);

@@ -543,16 +543,23 @@ export class Scheduler {
       }
 
       // If the first tool is parallelizable, batch all contiguous parallelizable tools.
-      // Also allow contiguous edit/write calls targeting DISTINCT file paths to execute
-      // concurrently in one wave (WriteFile/Edit already use per-path locks).
+      // Also allow contiguous write_file/replace calls targeting DISTINCT file paths
+      // (unless wait_for_previous=true or errored) to execute concurrently in one wave.
+      const CONCURRENT_EDIT_TOOLS = new Set(['write_file', 'replace']);
       const getEditTargetPath = (req: ToolCallRequestInfo): string | undefined => {
+        if (!CONCURRENT_EDIT_TOOLS.has(req.name)) return undefined;
+        if (req.args?.['wait_for_previous'] === true) return undefined;
         const p = req.args?.['file_path'];
         return typeof p === 'string' && p.trim() ? p.trim().toLowerCase() : undefined;
       };
       if (isParallelizable(next.request)) {
         while (this.state.queueLength > 0) {
           const peeked = this.state.peekQueue();
-          if (peeked && isParallelizable(peeked.request)) {
+          if (
+            peeked &&
+            peeked.status !== CoreToolCallStatus.Error &&
+            isParallelizable(peeked.request)
+          ) {
             this.state.dequeue();
           } else {
             break;
@@ -564,8 +571,11 @@ export class Scheduler {
           const seenPaths = new Set<string>([firstPath]);
           while (this.state.queueLength > 0) {
             const peeked = this.state.peekQueue();
-            const nextPath = peeked ? getEditTargetPath(peeked.request) : undefined;
-            if (peeked && nextPath && !seenPaths.has(nextPath)) {
+            if (!peeked || peeked.status === CoreToolCallStatus.Error) {
+              break;
+            }
+            const nextPath = getEditTargetPath(peeked.request);
+            if (nextPath && !seenPaths.has(nextPath)) {
               seenPaths.add(nextPath);
               this.state.dequeue();
             } else {

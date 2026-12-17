@@ -1,138 +1,104 @@
-# Gemini-CLI 深度改造需求与架构设计总文档（全量逐轮核对版）
+# Gemini-CLI 深度改造需求与工作流总文档（严格按用户原始对话逐条对齐）
 
-> **仓库分支**：`feat/autonomous-cleanroom-kv-agent`（基于 `git@github.com:adjfangjiawei/gemini-cli.git` 独立分支演进，保持官方 `main` 干净，严禁提交任何 API Key/密钥）
-> **最后核对基准**：已逐行对照全部 74 轮历史对话（`F:\SoftwareDevelop\对话内容.md`，2,893 行）与最新指令，零遗漏覆盖。
-> **定位**：面向中大型复杂软件工程的 **100% 通用化、零遗忘对话与规范、零短调用、高密压缩上下文、反 Demo 深思考、单次控量写码、5 阶段 Clean-Room 形式化验证、全程透明可观测** 自治 Coding Agent。
-
----
-
-## 1. 不可逾越的核心底线（全部来自真实对话硬指令）
-
-1. **100% 通用化 Agent（零业务、零具体实现教学、零行数硬编码）**
-   - 系统提示词与工具 Schema **绝对不得出现具体业务领域名词**，也不得写“具体某个任务该怎么实现”或“单个文件必须写满 N 行”这类作弊规则。
-   - 必须依靠 **通用工程流程机制**（细粒度拆分 + 写前逐文件详尽规划 + 对抗式反 Demo 自批判 + Clean-Room 审查）来遏制模型偷懒与 demo 化。
-2. **绝对不能忘记对话内容与规范（零失忆铁律）**
-   - 彻底废弃官方有损 LLM 摘要压缩（`utility_compressor`）。
-   - **不仅 Turn-0 需求与规范永久 Pin 住，后续每一轮人类用户发出的所有对话指令、纠偏与硬约束（无论多短，哪怕只有 10 个字）都必须永久无损存档进 KV Store、镜像到 `.gemini/USER_DIRECTIVES.md`，并在超 100W Clean Epoch Reboot 时原字原样保留，绝不遗忘、绝不转述失真！**
-3. **禁止盲人摸象与碎片化短调用（全输入 + 高密度有效长输出）**
-   - 彻底摆脱“反复 `grep` -> 读几十行 -> 猜着改 -> 报错再 `grep`”的盲人摸象模式。
-   - 追求 **50W+ 级大上下文高密输入 + 全程 `HIGH` 深度思考 + 高 KV 缓存命中 + 极少次数的高密度长调用**；短调用（隐蔽后台辅助调用、数百 token 试探轮、断流后额外补读轮）绝对不可接受。
-4. **读尽量多、想尽量深、写严格控量（一次不要让它写太多代码）**
-   - **读**：单轮并发全量拉取所需全部上下文（读文件上限 ≥20 万行）。
-   - **想**：动手写代码前把所有东西彻底想透——每个文件写之前必须先走完整细化规划 + 对抗式反 Demo 自批判（支持多步续思考突破单次 600s 墙）。
-   - **写**：**一次不要让它写太多代码**（每里程碑 / 每执行轮最多 1~2 个核心源码文件），避免单次硬塞十几个文件导致每个文件被压缩成 200~400 行玩具 demo 或撞上 600s 网关超时。
-5. **高信息密度源码 + 严格自底向上一次性写好（严禁 Demo-First 与低密度水代码）**
-   - 禁止先写简陋 demo / 临时简化构建文件再迭代重写；必须按模块依赖 DAG 严格自底向上逐层一次产出最终生产级代码与永久构建目标。
-   - 产出的源码本身必须具备 **高信息密度**，杜绝大量低信息量模板代码、机械重复水代码与只处理 happy-path 的浅层实现。
-6. **物理禁止作者自写测试 + 完整上下文自审 + 5 阶段 Clean-Room 形式化验证**
-   - 作者完成编码后不得急急忙忙提交，必须先做完整上下文逐项对照 Review；严禁写无效敷衍测试。
-   - 在工具层物理拦截执行任务的 Author AI 创建/修改任何测试文件（作者写测试必然全绿）。
-   - 审查与形式化验证必须由 **剥离全部前序对话上下文的 Clean-Room AI** 独立完成并真机运行。
-7. **无需人工管脚本 + 交互纠偏 + 关闭可 `/resume` + 全程透明可见**
-   - 所有能力直接内置进 `gemini` 主命令，用户只提需求，Agent 自主调度全部阶段与压缩表示。
-   - 支持类 Antigravity 的运行中交互输入（普通回车排队、快捷键立即插队纠偏不丢成果与记忆）与关闭后 `/resume`。
-   - 压缩表示、每轮规划/自批判、实时阶段进度与 API 遥测全部以可读文件透明落盘，随时可查。
+> **来源依据**：100% 严格对照 `F:\SoftwareDevelop\对话内容.md` 中**用户本人发出的全部 75 条消息**（Turn #0 + #1~#74），**只记录用户的真实要求，不混入 AI 自说自话，不把“外部验收失败准则”错塞进 Agent 内部流程**。
+> **仓库分支**：`feat/autonomous-cleanroom-kv-agent`（fork 自官方 `gemini-cli`，保持 `main` 分支干净，严禁提交任何 API Key/密钥）。
 
 ---
 
-## 2. 逐项需求清单与当前实现映射
+## 第一部分：`gemini-cli` 本体需求（100% 通用 Agent，零业务绑定）
 
-### 2.1 模型上限释放、全流程 `HIGH` 推理、突破 600s 与零短调用
+### 1. 硬性底线（绝对不可违反）
 
-| 需求项 | 详细要求（对应对话来源） | 当前实现位置 | 状态 |
-|---|---|---|---|
-| Gemini 4 满血支持与网关兼容 | 原生支持 `gemini-4-carbon` / `hydrogen` / `neon`、`maxOutputTokens = 1,048,576`、兼容标准 v1beta 网关与本地 `~/.gemini/.env` | `packages/core/src/config/models.ts`, `defaultModelConfigs.ts`, `tokenLimits.ts`, `geminiChat.ts`, `packages/cli/src/config/auth.ts` | 已落地 |
-| 全流程锁死 `HIGH` 且绝不丢失推理等级 | 彻底根治 `Medium`/`LOW` 静默降级或网关日志显示 `-`（未传推理等级）；所有主调用、执行轮、续写轮、IR 编译轮、Clean-Room 阶段均强制透传 `thinkingLevel: HIGH` | `packages/core/src/core/geminiChat.ts`, `packages/cli/src/nonInteractiveCli.ts`, `autonomousOrchestrator.ts` | 已落地 |
-| 彻底清零隐蔽后台短调用 | 关停默认 LLM 循环检测、后台会话摘要、Fast-Ack 与碎片化子代理委派；清除官方 System Prompt 中诱发短回复/盲目 grep/分多轮微改的矛盾指令 | `loopDetectionService.ts`, `sessionSummaryUtils.ts`, `fastAckHelper.ts`, `prompts/snippets.ts` | 已落地 |
-| 解除读写、命令与轮次截断上限 | 单次读文件 ≥ 20 万行（现 **250,000 行 / 100MB**）；Shell/工具输出 **2MB–4MB**；`MAX_TURNS = 1000`；放开不同路径并发写入调度 | `tools/read-file.ts`, `tools/shell.ts`, `tools/batch-ops.ts`, `utils/constants.ts`, `config/config.ts`, `scheduler/scheduler.ts` | 已落地 |
-| 批量并发原语与突破 600s 机制 | `batch_ops` 单轮合并并行读与串行/并行命令链；写文件改走纯文本流式围栏 `<<<WRITE_FILE>>>` 实时逐文件落盘（已实测纯文本 SSE 突破 600s 达 1187.9s，彻底规避大 JSON `functionCall` 缓冲在 ~600s 撞墙）；配合多步续思考与锚点续写 | `tools/batch-ops.ts`, `utils/streamingFileMaterializer.ts`, `nonInteractiveCli.ts`, `autonomousOrchestrator.ts` | 已落地 |
-| 断流零短调用恢复 | 中途遇偶发 502 / 断流时保留已落盘文件，并把已落盘文件内容直接内联进恢复消息，杜绝额外补读短调用 | `packages/cli/src/nonInteractiveCli.ts`, `packages/core/src/core/geminiChat.ts` | 已落地 |
-| 全量线级抓包落盘监控 | 每次 API 调用完整无截断保存 `request.json`、`system-prompt.txt`、`response.json` 与 `pipeline_trace.jsonl`，1:1 对齐中转站账单与输入/缓存/输出长度 | `packages/core/src/core/loggingContentGenerator.ts` | 已落地 |
-
----
-
-### 2.2 上帝视角与 AI 专用极限高密无损压缩表示（L0 / L1 / L2）
-
-| 维度 | 详细要求（对应对话来源） | 实现与落盘位置 | 状态 |
-|---|---|---|---|
-| **L0 全局骨架地图** | 毫秒级提取目录树、类/结构体/函数签名与依赖拓扑，直接干掉 80%+ 盲目 `grep` | `packages/core/src/tools/repo-map.ts`（`repo_map`） | 已落地 |
-| **L1 极限高密无损压缩表示** | 几百万行代码分析靠逻辑形式化而非原始语法；**给 AI 消费不必照顾人类排版，允许高度缩写、紧凑中文+原样标识符+数学/逻辑算符、声明式规则表（编程语言不支持的表达）**；彻底剥离版权头、注释、换行空格、`\|\|` 链、胶水套壳、重复循环与大常量查找表，**100% 无损保留所有分支条件、边界阈值、宏守卫、错误码、状态写入与 `@L起-L止` 回溯锚点**（目标 ~6x–15x 压缩，如 1000 行压成 ~2000 字级） | Stage-A 确定性引擎：`packages/core/src/tools/code-logic-ir.ts`（`code_logic_ir`）<br>Stage-B 批量长调用语义编译：`autonomousOrchestrator.ts:syncDenseLogicCache` + `scripts/compile-dense-nl.mjs`<br>SHA256 永久缓存：`.gemini/dense-nl-cache/<sha256>.md` | 已落地 |
-| **L2 按需原文回溯** | 全局分析、根因定位、审查完全基于 L1 压缩表示；仅在真正修改或精确核验时，按 `@L起-L止` 锚点通过 `read_context_bundle` / `batch_ops` 批量拉取 L2 原文 | `packages/core/src/tools/read-context-bundle.ts`（`read_context_bundle`） | 已落地 |
-| **压缩表示全程透明镜像** | 不再隐藏在哈希文件名下：自动 1:1 按源码路径镜像每个文件的压缩表示与压缩倍率，并提供全仓汇总单文件随时查阅 | `.gemini/compressed-ir/<relPath>.ir.md`<br>`.gemini/compressed-ir/ALL_COMPRESSED_REPO.md`<br>`.gemini/pipeline/<runId>/LIVE_COMPRESSED_REPO.md` | 已落地 |
-| 配套内置通用 Skill | 函数/类列表与骨架捕获 Skill（`repo-skeleton-capture`）+ 代码转 AI 极限高密无损逻辑 Skill（`code-to-dense-logic`），内置随 `gemini-cli` 分发，零业务绑定 | `packages/core/src/skills/builtin/repo-skeleton-capture/SKILL.md`<br>`packages/core/src/skills/builtin/code-to-dense-logic/SKILL.md` | 已内置落地 |
-| `read_context_bundle` 依赖图自动展开与 `grep` 严格降级 | `read_context_bundle` 支持入口文件、通配符及 1–2 层 `#include`/`import` 依赖自动展开一次性连根拉全；严禁局部切片盲写（Read-All-First）；`grep` 仅限精确报错串或全局宏定位，禁止用 `grep` 探索模块结构 | `packages/core/src/tools/read-context-bundle.ts`, `packages/core/src/prompts/snippets.ts` | 已落地 |
-
----
-
-### 2.3 KV 驱动的零失忆 >100W 虚拟内存引擎与缓存保护
-
-| 需求项 | 详细要求（对应对话来源） | 当前实现位置 | 状态 |
-|---|---|---|---|
-| **零遗忘全部用户对话与规范（最高优先级）** | **永久保留 Turn-0 需求/规范 + 每一轮人类用户对话与纠偏指令（0 字符长度门槛，哪怕 5 个字也永久存档）**；自动同步人类可读账本 `.gemini/USER_DIRECTIVES.md`；即使触发 >100W Pass 5 Clean Epoch Reboot 也全文原样带入新 Epoch，绝不失忆 | `packages/core/src/context/contextKvStore.ts`, `packages/core/src/context/deterministicMemoryEngine.ts` | 已修复落地 |
-| 彻底废弃官方有损 LLM 摘要压缩 | 0 次总结类 LLM 调用；不再把历史喂给模型写散文摘要导致规范与代码细节指数衰减 | `packages/core/src/context/chatCompressionService.ts`, `packages/cli/src/config/settingsSchema.ts` | 已落地 |
-| 保护隐式 KV Prefix Cache（≥1h TTL） | 实测上游缓存保质期 ≥ 1 小时；85% 水位以下严禁改写历史前缀，Stage-2 跨里程碑复用同一连续会话，最大化 70%–99% `cachedContentTokenCount` 命中率 | `packages/core/src/context/toolOutputMaskingService.ts`, `autonomousOrchestrator.ts` | 已落地 |
-| 默认对话全过程 KV 落盘索引 | 每轮自动以确定性 KV 对（`spec:*` / `user:*` / `file:*` / `write:*` / `cmd:*` / `plan:*` / `note:*` / `epoch:*`）无损持久化至 `.gemini/context-kv/`（内容寻址去重） | `packages/core/src/context/contextKvStore.ts` | 已落地 |
-| 超 100W 5 级确定性无损回收 | Pass 1 折叠旧命令日志 → Pass 2 去重过期文件副本 → Pass 3 L2 原文降级 L1 压缩逻辑 → Pass 4 冷块换出为精确 KV 指针 → Pass 5 零 LLM Clean Epoch Reboot（保留全部用户对话账本 + Turn-0 + 权威文件/Git 清单 + Pinned Notes + KV 目录 + 模型原版最新蓝图） | `packages/core/src/context/deterministicMemoryEngine.ts`, `packages/core/src/core/client.ts` | 已落地 |
-| O(1) 批量无损取回 | 通过原生 `kv_memory` 工具单次批量取回任意被换出键的原文（`raw`）或压缩逻辑（`ir`） | `packages/core/src/tools/kv-memory.ts`（`kv_memory`） | 已落地 |
-
-#### 上下文“持有 vs. 丢弃/降级”双边决策矩阵（持续调优准则）
-
-| 决策类别 | 具体内容 | 处理策略 |
-|---|---|---|
-| **永久持有（MUST HOLD，绝不丢失）** | Turn-0 需求与规范、**全部轮次人类用户对话与纠偏指令（0 字符门槛）**、核心不变量 `note:*`、当前权威文件终态/高密逻辑 IR、模型原版最新蓝图、未解决报错与失败上下文 | 永久 Pin 在工作内存或无损写入 `.gemini/USER_DIRECTIVES.md` + Pass 5 Clean Epoch Checkpoint |
-| **降级持有（DEMOTE，去噪保逻辑）** | 较早轮次读入且当前不再直接编辑的大段 L2 原始源码 | 降级为 L1 极限高密无损逻辑 IR（6x–15x 压缩，附带 `kv_raw` 指针，不丢逻辑、清除语法噪音） |
-| **无损换出/丢弃噪音（DISCARD NOISE）** | 已解决的旧编译/命令冗长进度日志、被后续改写覆盖的过期旧版本文件副本、ANSI/重复进度行、写入正文双倍回显 | 折叠为 1 行确定性 KV 指针（`[KV_CMD: ...]` / `[KV_SUPERSEDED: ...]`），RAM 零污染且磁盘 100% 可回溯 |
+1. **100% 通用 Agent（Turns #71, #72）**
+   - 系统提示词和工具 Schema **绝对不得出现任何具体业务领域词**，也不得在提示词里教具体任务怎么实现，不得写死“某文件必须写多少行”。
+2. **零短调用、全输入、长输出、全流程 `HIGH`（Turns #0, #6, #7, #9, #27, #30, #46, #47, #56, #57）**
+   - 严禁短调用（隐蔽后台短调用、挤牙膏式单文件小读取/小命令、断流后补读短调用）。
+   - 追求 **50W+ 上下文级大输入 + 高质量长输出**。
+   - **所有调用必须强制传 `thinkingLevel: HIGH`**，严禁静默降级为 `Medium` 或漏传推理等级（网关显示 `-`）。
+3. **解除所有保守上限 & 突破 600s 流式限制（Turns #0, #5, #22, #23, #24, #25, #26, #73）**
+   - 释放 Gemini 4 百万输出上限（`maxOutputTokens = 1,048,576`），不设人工 64K 天花板。
+   - 单次读文件上限 **≥ 20 万行**（现 `250,000` 行 / `100MB`）；Shell/工具输出上限 2MB–4MB；`MAX_TURNS = 1000`。
+   - 放开单轮并行工具调用（只读 `Promise.all` + 不同路径编辑并发 + 复合批处理 `batch_ops`），一轮拿尽可能多信息、执行尽可能多命令，避免反复往返调 API。
+   - 突破 600s 限制：纯流式 SSE + 思考块保活 + 客户端 `undici` `headersTimeout`/`bodyTimeout = 1,800,000ms`（30 分钟）+ 流式围栏 `<<<WRITE_FILE>>>` 实时落盘 + 断流/`MAX_TOKENS` 锚点无缝续写 + 多步续思考。
+4. **做好缓存 + 完整线级抓包落盘（Turns #8, #10, #52, #58）**
+   - 上游隐式 KV Prefix Cache 保质期至少 1 小时，禁止频繁改动历史前缀破坏缓存。
+   - 每次 API 调用完整无截断保存请求与响应（`request.json`、`system-prompt.txt`、`response.json`、`pipeline_trace.jsonl` 必须记录真实的 `thinkingLevel` / tokens / cache 命中 / 耗时），用于对照排查任何与目标相悖的提示词或降级 bug。
+5. **动手前想透、自底向上一次写好、控量写码、源码高信息密度（Turns #25, #26, #44, #48, #49, #50, #51, #74）**
+   - **禁止先写 demo / 简单构建文件再逐步迭代**，必须自底向上逐层一次性编写最终质量代码。
+   - **写每一个代码文件前必须先做完整细化规划**，把该文件的所有细节、边界条件、机制彻底想透再写。
+   - **一次不要让它写太多代码**（每里程碑 / 每轮最多 1–2 个核心文件），防止塞太多文件导致每个文件缩水成简陋 demo。
+   - 写出的源码本身必须是**高信息密度**的真实实现，消除低信息量模板水代码与浅层简化实现。
+6. **不急忙提交、先完整上下文自审、物理禁止执行任务的 AI 写测试（Turns #3, #4, #28）**
+   - 改完不要急着提交，先对照完整需求做全量上下文 Review，严禁写无效敷衍测试。
+   - **绝对不允许执行任务的 Author AI 写任何测试文件**（作者自写测试必然全绿），工具层物理拦截 `GEMINI_AUTHOR_NO_TESTS=1`。
 
 ---
 
-### 2.4 动手前彻底想透 + 控量写码 + 遏制 Demo 偷懒
+### 2. 高密无损压缩表示（L0 / L1 / L2）与使用方式（Turns #1, #12–#21）
 
-| 需求项 | 详细要求（对应对话来源） | 当前实现位置 | 状态 |
-|---|---|---|---|
-| 严格自底向上一次写好 | 禁止先写简单构建文件或临时入口凑 demo 再迭代重写；逐层产出永久模块与独立构建目标，最终入口只在最后装配 | `autonomousOrchestrator.ts`, `prompts/snippets.ts` | 已落地 |
-| 单组件细粒度拆分（1~2 核心文件/里程碑） | **一次不要让它写太多代码**：每里程碑仅负责 1 个高内聚组件（最多 1~2 个核心源码文件），列明完整生产能力清单 `C1..Cm` 与边界清单 `E1..Ek`；大型系统拆为 35–80+ 个聚焦组件 | `packages/cli/src/autonomousOrchestrator.ts` | 已落地 |
-| 写代码前强制 2 阶段逐文件规划与反 Demo 自批判 | 默认 `GEMINI_DEEP_THINK_PHASES=2`：<br>• **Phase 1**：逐文件详尽规划所有内部数据结构、状态机、热冷路径、生命周期/回收、并发隔离、可观测性与失效边界；<br>• **Phase 2**：对抗式反 Demo 自批判与扩容（假设 Phase-1 因“仍偏 demo”被打回，补全所有遗漏机制再锁定）；<br>• **Phase 3**：按锁定蓝图零压缩落盘，**每轮最多流式输出 1~2 个核心文件**，不压缩、不撞超时 | `packages/cli/src/nonInteractiveCli.ts`, `autonomousOrchestrator.ts`, `prompts/snippets.ts` | 已落地 |
-| 源码高信息密度与防模板水代码 | 消除低信息量模板水代码、冗长复制粘贴分发表与空壳封装，确保实现主体为高密度真实算法、状态机与边界逻辑 | `prompts/snippets.ts`, `autonomousOrchestrator.ts` | 已落地 |
-| 确定性里程碑验收门禁 | 校验里程碑声明的全部源码文件与真实构建产物存在，缺失自动触发最多 2 轮修复 | `packages/cli/src/autonomousOrchestrator.ts` | 已落地 |
-
----
-
-### 2.5 5 阶段 Clean-Room 形式化开发、审查与验证闭环
-
-| 阶段 | 隔离边界与职责 | 输入 | 输出 | 状态 |
-|---|---|---|---|---|
-| **Stage 0** | 自动高密 IR 同步 | 现有工作区源码 | BEFORE 压缩快照 + `.gemini/compressed-ir/` | 已落地 |
-| **Stage 1** | Spec AI（**零代码**） | 纯用户需求 + 本地环境事实 | 外部形式化工具需校验的完整规约、不变量 `I1..Ik`、禁用反模式 `P1..Pm`、验证需求 `V1..Vq`/`N1..Nr`、严格自底向上单组件里程碑 | 已落地 |
-| **Stage 2** | Author AI（**物理禁写测试** `GEMINI_AUTHOR_NO_TESTS=1`） | 需求 + Stage-1 规约（连续 KV 会话）；交付前先完整上下文自审，禁止急忙提交与凑数测试 | 最终生产级代码 + 真实目标编译通过 + 每里程碑刷新压缩 IR 镜像（累计 ≥35KB 自动批量 LLM 编译） | 已落地 |
-| **Stage 3** | Clean-Room Principal Reviewer（**剥离全部前序对话**） | 完整需求 + Stage-1 规约 + 修改前/后压缩表示 | **Gate #1 优先判定反 Demo 架构深度与完整度**（先判是不是 demo，再查 Gate #2 局部 bug 与边界）；`FAIL` 自动打回 Author 修复 | 已落地 |
-| **Stage 4** | Clean-Room Verifier-Spec AI（**剥离全部前序对话**） | 需求 + Stage-1 规约 + 修改后压缩表示 + 本地环境探测 | 形式化验证的压缩语言（正向证明 + 反向反例/变异证明） | 已落地 |
-| **Stage 5** | Clean-Room Verifier-Codegen & Runner（**剥离全部前序对话**） | Stage-4 压缩验证语言 + 本地环境探测 | 1:1 落盘可执行形式化验证代码（含 `MAX_TOKENS` 自动无损续写）+ 真机运行验证（失败仅允许 Author 修复生产代码） | 已落地 |
+- **核心原则（Turns #12, #13, #14, #15, #16, #17, #18, #19, #20, #21）**：
+  - 几百万行代码每行都有用但信息密度极低（换行/空格、长 `||` 链、胶水套壳、重复循环、大常量表、版权/注释）。
+  - **分析、规划、Review、设计形式化验证时，完全基于高密无损压缩表示（L1）**；**只有真正修改代码或精确回溯时，才加载原始源码（L2）**。
+  - 给 AI 消费的压缩表示**不必迁就人类自然语言阅读习惯**，允许高度紧凑缩写、声明式规则表和编程语言不支持的紧凑表达，只要 **100% 不丢失任何逻辑细节**（分支条件、边界阈值、宏守卫 `#ifdef`、错误码、状态写入、`@L起-L止` 行号锚点）。
+- **三层视图与工具**：
+  - **L0 全局骨架（`repo_map` + 内置 `repo-skeleton-capture` Skill）**：目录树 + 类/结构体/函数列表 + 依赖边，干掉盲目 `grep`。
+  - **L1 极限高密无损逻辑（`code_logic_ir` + 批量 Stage-B 语义编译器 + 内置 `code-to-dense-logic` Skill）**：
+    - Stage-A 确定性压缩（即时回退）；
+    - Stage-B 批量长调用语义编译（打包 30–50 文件发单次长调用，严禁短调用），按文件 `SHA256` 永久缓存在 `.gemini/dense-nl-cache/<sha256>.md`，并 1:1 透明镜像到 `.gemini/compressed-ir/<relPath>.ir.md` 与 `.gemini/compressed-ir/ALL_COMPRESSED_REPO.md`。
+  - **L2 原始源码按需回溯（`read_context_bundle` + `batch_ops.reads`）**：支持入口文件、通配符与 `#include`/`import` 依赖自动展开；`grep` 仅限精确报错串或全局宏定位。
 
 ---
 
-### 2.6 无缝易用性、交互纠偏、断点续跑与全程透明化
+### 3. 零失忆记忆管理与 >100W 上下文 KV 虚拟内存（Turns #11, #29, #31–#36）
 
-| 需求项 | 详细要求与路径 | 状态 |
-|---|---|---|
-| 原生内置零外挂脚本 | 直接 `gemini -y --skip-trust` / `--prompt-file` / `--autonomous` / `--simple` 启动，无需用户手动调用外挂脚本；配好 `~/.gemini/.env` 与 `gemini.ps1`（突破 Windows `cmd.exe` 8191 字符限制） | 已落地 |
-| 类 Antigravity 运行中交互纠偏 | 运行中按 `Enter` 推入排队队列；跑偏时按快捷键（当前默认 `Alt+M`，可在键位配置修改，不强绑）立即中止当前推理并带着纠偏意见重跑当前阶段，不丢已写成果与记忆 | 已落地 |
-| 关闭随时 `/resume` 续跑 | 断点实时保存在 `.gemini/pipeline/latest-state.json`；重新进入后 `/resume pipeline` 或 `gemini -y --skip-trust --resume-pipeline` 精确续跑 | 已落地 |
-| 全程透明可观测产物 | • `.gemini/LIVE_STATUS.md`：实时阶段、里程碑总表、压缩率与 API 遥测表<br>• `.gemini/USER_DIRECTIVES.md`：零遗忘用户全部对话指令账本<br>• `.gemini/compressed-ir/<relPath>.ir.md` & `ALL_COMPRESSED_REPO.md`：压缩表示逐文件与全仓镜像<br>• `.gemini/pipeline/<runId>/readable/`：每轮 Phase-1 规划、Phase-2 反 Demo 自批判与执行的可读 Markdown<br>• `.gemini/pipeline/<runId>/api-dumps/` & `pipeline_trace.jsonl`：原始线级请求/响应与指标日志 | 已落地 |
+- **彻底废弃官方有损 LLM 摘要压缩**：绝不把整个上下文喂给 AI 总结（信息必然严重丢失并导致失忆短调用）。
+- **全过程默认存为 KV 对（`.gemini/context-kv/`）**：
+  - 每一轮对话、需求/规范、**全部人类用户指令与纠偏（0 字符长度门槛，同时落盘 `.gemini/USER_DIRECTIVES.md`）**、读入文件、写入文件（含流式 `<<<WRITE_FILE>>>`）、命令输出、模型原版蓝图，全部默认按确定性 KV 对无损落盘索引。
+- **持有 vs. 降级 vs. 无损换出策略**：
+  - **永久持有**：Turn-0 需求规范、全部轮次人类用户对话原话、Pinned `note:*` 完整正文、权威文件状态、未解决报错。
+  - **降级持有**：较早轮次的 L2 原始源码（含已写完的旧流式 `<<<WRITE_FILE>>>` 块）→ 降级为 L1 高密压缩表示 + `[kv_raw]` 指针。
+  - **无损换出**：已解决的冗长命令日志、被后续改写覆盖的过期文件旧副本、冷数据块 → 1 行 `[KV_*: key]` 指针，需要时通过 `kv_memory(get, keys=[...])` O(1) 批量无损取回。
+  - **超 100W Clean Epoch Reboot（0 次 LLM 总结调用）**：完整存档旧历史到 `epoch:archive:<ts>`，新 Epoch 保留原文 Turn-0 + 全部人类用户对话原话 + 权威文件/Git 清单 + Pinned Notes 完整正文 + KV 索引目录 + 模型原版最新蓝图 + 热尾轮次。
 
 ---
 
-## 3. 端到端真实项目验收与反 Demo 审计铁律（仅用于外部验收，严禁写进 Agent 系统提示词）
+### 4. `gemini-cli` 端到端完整工作流程与执行顺序（Turns #18, #19, #28, #38–#41, #74）
 
-1. **真实靶场项目**：`F:\SoftwareDevelop\aetherdb`（需求文档 `F:\SoftwareDevelop\aetherdb\REQUIREMENTS.md`，目标 ~10W–20W 行级零 GUI 纯 C++20 嵌入式+分布式数据库与共识引擎）。
-2. **绝对职责隔离**：协调者 **0 参与代写 AetherDB 源码**，每 15 分钟持续自动巡检日志、遥测与产出代码，发现 `gemini-cli` 缺陷立即反哺调优。
-3. **真实工业标杆对照规范（禁止偷懒与虚报）**：
-   - 必须完整克隆（禁止稀疏检出敷衍）真实上游工业标杆仓库（LLVM / RocksDB / PostgreSQL / DuckDB / LZ4 / etcd-raft），执行完整 `tree` 并将核心参照文件合并通读后再建立外部验收标准；严禁引用不存在的文件路径。
-4. **反 Demo 第一视角审计（体量与架构完整度优先于局部找虫）**：
-   - 审查生成代码时，**先判是不是 demo 级实现**（对照工业标杆检查组件架构体量、能力完整度、生命周期/回收/并发/恢复机制；明显过短或过度简化的玩具实现直接一票否决，绝不拿 400 行 demo 扣局部细节后判合格）；
-   - 再查具体逻辑错误、未定义行为、并发竞态与边界漏洞；
-   - 同步核验 API 遥测与 **5 项硬性量化指标**：
-     1. 总 API 往返轮数（消除挤牙膏）；
-     2. 单轮并发工具调用/信息吞吐密度（只读并发 `Promise.all` + 批量命令流水线，解除单轮工具数截断）；
-     3. Token 经济性与缓存命中率（`cachedContentTokenCount` 高命中，拒绝重复冷启动）；
-     4. 生成完整性与推理等级（100% `thinkingLevel=HIGH`、零 `Medium`/`-`、零 `MAX_TOKENS` 静默截断、零 `TODO`/省略号）；
-     5. 工程交付质量（Pass@1 编译通过率 + 独立 Clean-Room Stage 3 `PASS` & Stage 5 形式化验证 `VERIFIED_PASS`）。
+1. **Stage 0 — 工作区压缩表示同步（自动，零人工脚本）**
+   - 扫描现有工作区源码，按 `SHA256` 查 `.gemini/dense-nl-cache/`，未命中文件打包单次长调用编译，生成 `BEFORE` 高密压缩快照与 `.gemini/compressed-ir/` 透明镜像。
+2. **Stage 1 — 独立需求规格 AI（严格零代码，Turn #28）**
+   - **输入**：只给用户原始需求（+ 本地工具链环境事实），**不给任何代码**。
+   - **输出**：外部形式化验证工具所需的完整规约、不变量 `I1..Ik`、禁用反模式 `P1..Pm`、自底向上单组件里程碑表（每里程碑最多 1–2 个核心源码文件）。
+3. **Stage 2 — Author AI 自底向上执行（物理禁写测试 + Epoch 分代压缩表示循环）**
+   - **输入**：Stage-1 规约 + 全部用户原始指令 + 当前仓库 L1 高密压缩表示。
+   - **单里程碑顺序**：按需回溯直接耦合文件的 L2 原文（新建文件跳过）→ DeepThink Phase 1（逐文件详尽规划，不写代码）→ DeepThink Phase 2（对抗自审补全遗漏细节，不写代码）→ 流式 `<<<WRITE_FILE>>>` 每次最多写 1–2 个核心文件 → 一次性编译验证本层永久目标 → 里程碑完成门控（缺文件/缺构建产物则定向补齐，不再重复走 2 轮只读规划）。
+   - **Epoch 分代刷新**：同一个 Epoch 内（≤5 个里程碑且上下文 <550K）保持前缀 100% 不变吃满 KV Prefix Cache；跨 Epoch 边界时，批量把新代码编译成 L1 高密压缩表示并开启新 Epoch，使 Author 始终以高密压缩表示持有全局工程逻辑，仅对直接修改的文件回溯 L2 原文。
+4. **Stage 3 — Clean-Room BEFORE/AFTER 对比 Review（剥离全部前序对话，Turn #28）**
+   - **输入**：清空全部 Author 历史，同时给：`完整用户需求` + `Stage-1 规约` + `BEFORE 压缩表示` + `AFTER 压缩表示`。
+   - **职责**：逐项找出所有不满足需求与不变量的内容并输出明确 `PASS`/`FAIL` 结论（`FAIL` 绝不静默标通过跳过）。
+5. **Stage 4 — Clean-Room 形式化验证压缩语言设计（剥离全部前序上下文，Turn #28）**
+   - **输入**：清空全部前序上下文，只给：`AFTER 压缩表示` + `Stage-1 形式化需求` + `用户需求` + `本地环境探针`。
+   - **输出**：形式化验证的压缩语言（1:1 覆盖 `I1..Ik` / `P1..Pm` 的正向证明与负向反例/变异证明）。
+6. **Stage 5 — 独立落码 & 真机运行形式化验证（剥离全部前序上下文，Turn #28）**
+   - **输入**：另开一次 Clean-Room 调用，只给 `Stage-4 压缩验证语言` + `本地环境探针` → 1:1 完整落实为可执行验证代码（自动 `MAX_TOKENS` 续写）→ 真机运行。
+7. **交互纠偏、断点 `/resume` 与透明可观测（Turns #38–#41）**
+   - 全部原生内置于 `gemini` 主命令（无需手工调用 `scripts/` 外挂脚本）。
+   - 运行中支持交互输入（回车排队；快捷键如 `Alt+M` 立即中止当前请求并带纠偏重跑当前步骤，不丢记忆与成果）。
+   - 随时关闭，下次通过 `/resume pipeline` 或 `gemini --resume-pipeline` 从 `.gemini/pipeline/latest-state.json` 断点续跑。
+   - 全程透明落盘：`.gemini/LIVE_STATUS.md`、`.gemini/USER_DIRECTIVES.md`、`.gemini/compressed-ir/`、`.gemini/pipeline/<runId>/readable/`、`api-dumps/`、`pipeline_trace.jsonl`。
+
+---
+
+## 第二部分：协调者（Antigravity）对 `gemini-cli` 的外部实测验收铁律（严禁混入 `gemini-cli` 内部）
+
+> 以下条款是**用户对协调者（Antigravity）验收 `gemini-cli` 改造成果的要求**（Turns #38, #42, #43, #45, #48–#55, #59–#70, #74），与 `gemini-cli` 内部流程严格区分：
+
+1. **真实中大型工程靶场（Turn #38）**
+   - 在 `F:\SoftwareDevelop` 下创建独立工程（`aetherdb`，目标 ~20 万行级规模），**完全由改造后的 `gemini-cli` 自主开发，协调者严禁代写一行业务代码**，只做验收并反向修复/调优 `gemini-cli`。
+2. **每 15 分钟主动持续巡检日志与遥测（Turns #42, #43, #45）**
+   - 必须主动检查运行日志、真实 API 遥测（`thinkingLevel`、`cachedTokens`、输入/输出长度、短调用）和落盘代码，第一时间发现 `gemini-cli` 的 bug 并立刻止损修复，绝不放任烧钱空转。
+3. **工业级标杆完整克隆与真实通读（Turns #53–#55, #59–#69）**
+   - 验收必须完整克隆真实上游工业仓库（LLVM / RocksDB / PostgreSQL / DuckDB / LZ4 / etcd-raft），执行完整 `tree` 并把核心参考文件合并为 `all.txt` 完整通读后对照验收；严禁稀疏敷衍、严禁胡编不存在的文件路径。
+4. **反 Demo 判败铁律（Turns #48–#51, #55, #70, #74）**
+   - **审阅生成代码的第一视角不是抓局部小错，而是直接看它是不是在偷懒写 demo**（包括最直观的：代码规模与文件体量明显过短、信息密度低/全是模板水代码、核心生产机制被简化成玩具封装）。
+   - **只要发现 `gemini-cli` 写出来的是 demo 级别代码，即判定 `gemini-cli` 本次改造彻底失败**——绝不能放水说“要求已对齐”，也绝不能指望靠 Stage 3 自动打回来掩盖 `gemini-cli` 本身的失败；必须立刻停跑、定位 `gemini-cli` 根因并修复架构后再重验。

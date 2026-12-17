@@ -1181,11 +1181,14 @@ export class GeminiChat {
 
       const thinkLevelEnv = process.env['GEMINI_THINKING_LEVEL']?.trim().toUpperCase();
       const thinkBudgetEnv = process.env['GEMINI_THINKING_BUDGET']?.trim();
-      if (thinkLevelEnv && thinkLevelEnv in ThinkingLevel) {
+      const validThinkLevels = new Set(['MINIMAL', 'LOW', 'MEDIUM', 'HIGH']);
+      if (thinkLevelEnv && validThinkLevels.has(thinkLevelEnv)) {
         config.thinkingConfig = {
           ...(config.thinkingConfig ?? {}),
           includeThoughts: true,
-          thinkingLevel: ThinkingLevel[thinkLevelEnv as keyof typeof ThinkingLevel],
+          // Gemini 4 API natively accepts MINIMAL/LOW/MEDIUM/HIGH even when @google/genai enum omits MEDIUM
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+          thinkingLevel: thinkLevelEnv as ThinkingLevel,
         };
       } else if (thinkBudgetEnv && Number.isFinite(Number(thinkBudgetEnv))) {
         config.thinkingConfig = {

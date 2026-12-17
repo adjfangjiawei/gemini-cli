@@ -338,6 +338,7 @@ async function cleanRoomStreamCall(opts: {
     let chunks = 0;
     let lastLog = t0;
 
+    let streamError: unknown = null;
     try {
       const stream = await contentGenerator.generateContentStream(
         {
@@ -391,7 +392,22 @@ async function cleanRoomStreamCall(opts: {
       if (ac.signal.aborted && ac.signal.reason instanceof ImmediateSteerInterrupt) {
         throw ac.signal.reason;
       }
-      throw err;
+      if (opts.steer?.isUserCancelled()) {
+        throw err;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isTransientStreamDrop =
+        text.length > 0 ||
+        thought.length > 0 ||
+        /incomplete json|terminated|econnreset|etimedout|epipe|socket|premature close|fetch failed|network|429|500|502|503|504|520|522|524|unavailable|deadline|internal/i.test(
+          errMsg,
+        );
+      if (attempt < maxCont && isTransientStreamDrop) {
+        streamError = err;
+        finishReason = `STREAM_DROP(${errMsg.slice(0, 80)})`;
+      } else {
+        throw err;
+      }
     } finally {
       if (prevPassId === undefined) delete process.env['GEMINI_ACTIVE_PASS_ID'];
       else process.env['GEMINI_ACTIVE_PASS_ID'] = prevPassId;
@@ -455,10 +471,14 @@ async function cleanRoomStreamCall(opts: {
     if (opts.steer) opts.steer.emit('stage', doneMsg);
     else process.stderr.write(`${doneMsg}\n`);
 
-    if (finishReason === 'STOP' && fullText.trim().length > 0) break;
-    const contMsg = `[AutoPipeline:${subStage}] Incomplete stream (finish=${finishReason}, textChars=${fullText.length}, thoughtChars=${fullThought.length}) -> launching seamless continuation (${attempt + 1}/${maxCont})...`;
+    if (!streamError && finishReason === 'STOP' && fullText.trim().length > 0) break;
+    const backoffMs = streamError ? Math.min(15_000, 3_000 * (attempt + 1)) : 0;
+    const contMsg = `[AutoPipeline:${subStage}] Incomplete stream (finish=${finishReason}, textChars=${fullText.length}, thoughtChars=${fullThought.length}) -> launching seamless continuation (${attempt + 1}/${maxCont})${backoffMs > 0 ? ` after ${backoffMs / 1000}s backoff` : ''}...`;
     if (opts.steer) opts.steer.emit('info', contMsg);
     else process.stderr.write(`${contMsg}\n`);
+    if (backoffMs > 0) {
+      await new Promise((r) => setTimeout(r, backoffMs));
+    }
   }
 
   if (fullText.trim().length === 0) {

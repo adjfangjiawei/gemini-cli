@@ -8,19 +8,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Native Streaming Fenced File Materializer.
+ * Native Real-Time Streaming Fenced File Materializer.
  *
- * Solves Gemini SSE's server-side JSON `functionCall` buffering stall:
- *   - Packing 15-40 large source files into a single `batch_ops({ writes: [...] })`
- *     JSON `functionCall` forces the API server to buffer the entire 300KB+ JSON
- *     silently for 250-500s, causing gateway ~500s timeouts.
- *   - Streaming plain-text `<<<WRITE_FILE: rel/path >>> ... <<<END_WRITE_FILE: rel/path >>>`
- *     blocks streams token-by-token over SSE continuously (proven 800s+ / 90K+ tokens,
- *     0 stalls!) and seamlessly supports automatic `MAX_TOKENS` continuation.
+ * Solves TWO critical Gemini SSE failure modes for massive multi-file codegen:
+ *   1. Server-side JSON `functionCall` buffering stalls (~500s gateway timeout when
+ *      stuffing 15-40 large files into a single `batch_ops.writes` JSON object).
+ *   2. Mid-stream transient `502 INTERNAL` drops: by flushing EACH completed
+ *      `<<<WRITE_FILE: rel/path >>> ... <<<END_WRITE_FILE: rel/path >>>` block to
+ *      disk the INSTANT its closing fence arrives during SSE streaming, every
+ *      completed file is already safely persisted on disk before any network drop,
+ *      allowing seamless recovery from the exact unclosed file!
  *
  * Physically enforces:
- *   1. Strict workspace root path confinement (blocks `..` traversal).
- *   2. `GEMINI_AUTHOR_NO_TESTS=1` (Author AI cannot bypass no-tests guard via text fences).
+ *   - Strict workspace root path confinement (blocks `..` traversal & absolute paths).
+ *   - `GEMINI_AUTHOR_NO_TESTS=1` (Author AI cannot bypass no-tests guard via text fences).
  */
 
 const FORBIDDEN_AUTHOR_TEST_PATH_RE =
@@ -43,77 +44,118 @@ export interface StreamingMaterializeResult {
   unclosedPath?: string;
 }
 
-export function materializeStreamingWriteBlocks(
-  text: string,
-  rootDir: string,
-): StreamingMaterializeResult {
-  const written: MaterializedFileInfo[] = [];
-  const rejected: Array<{ relPath: string; reason: string }> = [];
+function writeValidatedBlock(
+  rawRelInput: string,
+  body: string,
+  absRoot: string,
+  noTests: boolean,
+): { written?: MaterializedFileInfo; rejected?: { relPath: string; reason: string } } {
+  const rawRel = rawRelInput.trim().replaceAll('\\', '/').replace(/^\.\//, '');
 
-  if (!text || !text.includes('<<<WRITE_FILE:')) {
-    return { written, rejected, hasUnclosedBlock: false };
-  }
-
-  const absRoot = path.resolve(rootDir);
-  const noTests = process.env['GEMINI_AUTHOR_NO_TESTS'] === '1';
-
-  WRITE_BLOCK_RE.lastIndex = 0;
-  let lastEndIndex = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = WRITE_BLOCK_RE.exec(text)) !== null) {
-    lastEndIndex = WRITE_BLOCK_RE.lastIndex;
-    const rawRel = m[1].trim().replaceAll('\\', '/').replace(/^\.\//, '');
-    const body = m[2];
-
-    if (!rawRel || rawRel.startsWith('/') || /^[A-Za-z]:/.test(rawRel)) {
-      rejected.push({
+  if (!rawRel || rawRel.startsWith('/') || /^[A-Za-z]:/.test(rawRel)) {
+    return {
+      rejected: {
         relPath: rawRel,
         reason: 'E_PATH_ABSOLUTE_FORBIDDEN: path must be workspace-relative',
-      });
-      continue;
-    }
+      },
+    };
+  }
 
-    const absTarget = path.resolve(absRoot, rawRel);
-    if (
-      absTarget !== absRoot &&
-      !absTarget.startsWith(absRoot + path.sep)
-    ) {
-      rejected.push({
+  const absTarget = path.resolve(absRoot, rawRel);
+  if (absTarget !== absRoot && !absTarget.startsWith(absRoot + path.sep)) {
+    return {
+      rejected: {
         relPath: rawRel,
         reason: 'E_PATH_ESCAPE_FORBIDDEN: path escapes workspace root',
-      });
-      continue;
-    }
+      },
+    };
+  }
 
-    if (noTests && FORBIDDEN_AUTHOR_TEST_PATH_RE.test(rawRel)) {
-      rejected.push({
+  if (noTests && FORBIDDEN_AUTHOR_TEST_PATH_RE.test(rawRel)) {
+    return {
+      rejected: {
         relPath: rawRel,
         reason:
           'E_AUTHOR_TEST_FORBIDDEN: Author AI is physically forbidden from writing test/spec/verify files',
-      });
-      continue;
-    }
+      },
+    };
+  }
 
-    fs.mkdirSync(path.dirname(absTarget), { recursive: true });
-    const content = body.endsWith('\n') ? body : `${body}\n`;
-    fs.writeFileSync(absTarget, content, 'utf8');
-    written.push({
+  fs.mkdirSync(path.dirname(absTarget), { recursive: true });
+  const content = body.endsWith('\n') ? body : `${body}\n`;
+  fs.writeFileSync(absTarget, content, 'utf8');
+  return {
+    written: {
       relPath: rawRel,
       absPath: absTarget,
       lines: content.split(/\r?\n/).length - 1,
       bytes: Buffer.byteLength(content, 'utf8'),
-    });
+    },
+  };
+}
+
+/**
+ * Incremental real-time materializer fed chunks directly inside the SSE stream loop.
+ * Writes each completed `<<<WRITE_FILE>>>` block to disk immediately on closing fence!
+ */
+export class StreamingIncrementalMaterializer {
+  private readonly absRoot: string;
+  private buffer = '';
+  private readonly writtenList: MaterializedFileInfo[] = [];
+  private readonly rejectedList: Array<{ relPath: string; reason: string }> = [];
+
+  constructor(rootDir: string) {
+    this.absRoot = path.resolve(rootDir);
   }
 
-  // Detect truncated/unclosed trailing <<<WRITE_FILE: ... >>> block (e.g. MAX_TOKENS cut-off)
-  const tail = text.slice(lastEndIndex);
-  const unclosedMatch = tail.match(/<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>/);
+  feed(chunk: string): MaterializedFileInfo[] {
+    if (!chunk) return [];
+    this.buffer += chunk;
+    if (!this.buffer.includes('<<<END_WRITE_FILE:')) {
+      return [];
+    }
 
-  return {
-    written,
-    rejected,
-    hasUnclosedBlock: Boolean(unclosedMatch),
-    unclosedPath: unclosedMatch ? unclosedMatch[1].trim() : undefined,
-  };
+    const noTests = process.env['GEMINI_AUTHOR_NO_TESTS'] === '1';
+    const newlyWritten: MaterializedFileInfo[] = [];
+    WRITE_BLOCK_RE.lastIndex = 0;
+    let lastEnd = 0;
+    let m: RegExpExecArray | null;
+
+    while ((m = WRITE_BLOCK_RE.exec(this.buffer)) !== null) {
+      lastEnd = WRITE_BLOCK_RE.lastIndex;
+      const res = writeValidatedBlock(m[1], m[2], this.absRoot, noTests);
+      if (res.written) {
+        this.writtenList.push(res.written);
+        newlyWritten.push(res.written);
+      } else if (res.rejected) {
+        this.rejectedList.push(res.rejected);
+      }
+    }
+
+    if (lastEnd > 0) {
+      this.buffer = this.buffer.slice(lastEnd);
+    }
+    return newlyWritten;
+  }
+
+  finalize(): StreamingMaterializeResult {
+    // One final sweep in case the closing fence had no trailing newline
+    this.feed('\n');
+    const unclosedMatch = this.buffer.match(/<<<WRITE_FILE:\s*([^\n>]+?)\s*>>>/);
+    return {
+      written: [...this.writtenList],
+      rejected: [...this.rejectedList],
+      hasUnclosedBlock: Boolean(unclosedMatch),
+      unclosedPath: unclosedMatch ? unclosedMatch[1].trim() : undefined,
+    };
+  }
+}
+
+export function materializeStreamingWriteBlocks(
+  text: string,
+  rootDir: string,
+): StreamingMaterializeResult {
+  const mat = new StreamingIncrementalMaterializer(rootDir);
+  mat.feed(text);
+  return mat.finalize();
 }

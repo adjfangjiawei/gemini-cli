@@ -270,7 +270,7 @@ async function cleanRoomStreamCall(opts: {
   for (let attempt = 0; attempt <= maxCont; attempt++) {
     const isCont = attempt > 0;
     const subStage = isCont ? `${opts.stageName}-cont${attempt}` : opts.stageName;
-    const activeThinking = isCont ? 'LOW' : opts.thinkingLevel;
+    const activeThinking = opts.thinkingLevel;
     const t0 = Date.now();
     const ac = opts.steer
       ? opts.steer.createStepAbortController()
@@ -599,7 +599,7 @@ async function syncDenseLogicCache(opts: {
       const res = await cleanRoomStreamCall({
         stageName: `${opts.stageTag}-dense-ir-b${b + 1}`,
         model: opts.model,
-        thinkingLevel: 'LOW',
+        thinkingLevel: 'HIGH',
         systemPrompt: denseSysPrompt,
         userPrompt,
         outDir: opts.outDir,
@@ -933,16 +933,23 @@ export async function runAutonomousPipeline(
       const stage1System = [
         'You are Stage-1 Clean-Room Formal Specification Architect.',
         'You are given ONLY the user requirements and local toolchain facts — ZERO source code.',
-        'Produce a rigorous, exhaustive, zero-ambiguity External Formal Specification & Multi-Milestone Execution Contract:',
-        '1. Exact System Architecture, Module/Directory Topology, Build System, and Public API/Protocol Contracts.',
-        '2. Complete Formal Invariants (`I1..Ik`) and Forbidden Anti-Patterns (`P1..Pm`), each mathematically falsifiable.',
-        '3. External Formal Verification Requirements (Positive Proof Gates `V1..Vq` + Mandatory Negative Counterexample/Mutation Proofs `N1..Nr`).',
-        '4. Concrete Multi-Milestone Author Build Schedule wrapped strictly as:',
+        'Produce a rigorous, exhaustive, zero-ambiguity External Formal Specification & STRICT BOTTOM-UP Layered Execution Contract:',
+        '1. Exact System Architecture, Module/Directory Topology, Permanent Modular Build System, and Public API/Protocol Contracts.',
+        '2. **STRICT BOTTOM-UP FINAL-QUALITY CONSTRUCTION (ZERO DEMO-FIRST PROTOTYPING!):**',
+        '   - NEVER design a "demo / toy prototype first, then rewrite iteratively" workflow!',
+        '   - NEVER schedule a throwaway `main.cpp` or temporary single-target `CMakeLists.txt` in early milestones just to produce a fake early executable!',
+        '   - Instead, decompose the project into a **Strict Bottom-Up Layered Library DAG**:',
+        '     * Each subsystem owns its OWN permanent, final-quality build definition (e.g. `src/<subsys>/CMakeLists.txt` defining its real static library target `add_library(<lib> STATIC ...)`) wired via modular `add_subdirectory(...)` from the root `CMakeLists.txt`.',
+        '     * Every bottom-up Milestone writes ONLY permanent, final-quality headers & `.cpp` implementations for that dependency layer and compiles its **own real library target(s)** (`cmake --build build --target <lib_target>`) with ZERO stubs and ZERO rewriting of earlier layers!',
+        '     * The top-level final executable/CLI binary is built ONLY in the final top Milestone once every lower library layer is 100% finalized.',
+        '3. Complete Formal Invariants (`I1..Ik`) and Forbidden Anti-Patterns (`P1..Pm`), each mathematically falsifiable.',
+        '4. External Formal Verification Requirements (Positive Proof Gates `V1..Vq` + Mandatory Negative Counterexample/Mutation Proofs `N1..Nr`).',
+        '5. Concrete Strict Bottom-Up Milestone Schedule wrapped strictly as:',
         '   <<<MILESTONE: M1 | Short Title>>>',
-        '   Exact files/modules to implement, exact interfaces, exact compilation gate command to run at the end of this milestone.',
+        '   Exact permanent files/libraries to implement in this bottom-up layer, exact interfaces, exact library-target compilation gate command.',
         '   <<<END_MILESTONE>>>',
-        '   For small tasks emit 1 milestone; for large multi-subsystem projects emit 3–8 cohesive, self-compiling milestones with ZERO stubs/TODOs.',
-        '5. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
+        '   For small tasks emit 1 milestone; for large multi-subsystem projects emit 4–8 strict bottom-up dependency layers with ZERO stubs/TODOs/demo code.',
+        '6. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
       ].join('\n');
 
       while (!state.stage1Done) {
@@ -1054,11 +1061,13 @@ export async function runAutonomousPipeline(
         ms.body,
         ``,
         `## MANDATORY AUTHOR EXECUTION RULES`,
-        `1. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (the CLI writes them to disk automatically in real time with ZERO timeout stall, even for 80K+ token outputs!), then run your build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
-        `2. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
-        `3. **REAL BUILD GATE**: Compile the project with the real local compiler and resolve all errors before finishing this milestone.`,
+        `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets (\`add_library\` / \`add_subdirectory\`) from the bottom up. NEVER write a throwaway demo \`main.cpp\` or toy temporary \`CMakeLists.txt\` just to iterate later—each layer compiles its own real permanent library target cleanly and NEVER rewrites finished lower layers!`,
+        `2. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (each completed file is flushed to disk LIVE during streaming with zero timeout loss!), then run your library/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
+        `3. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
+        `4. **REAL BUILD GATE**: Compile this layer's real target(s) with the local compiler and resolve all errors before finishing this milestone.`,
       ].join('\n');
 
+      const filesBeforeMs = (await listWorkspaceSourceFiles(rootDir)).length;
       await runAuthorPass(`milestone-${ms.id}`, authorPrompt);
 
       // If user sent an Alt+M immediate steer during this milestone, run a targeted course-correction pass!
@@ -1067,6 +1076,14 @@ export async function runAutonomousPipeline(
         await runAuthorPass(
           `milestone-${ms.id}-steer`,
           `${authorPrompt}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${imm}\nApply this correction across all relevant files in ONE consolidated batch and re-verify compilation.`,
+        );
+      }
+
+      // Deterministic Milestone Completion Gate: refuse to mark milestone complete if zero real files were produced!
+      const filesAfterMs = (await listWorkspaceSourceFiles(rootDir)).length;
+      if (filesAfterMs === 0 || (idx === 0 && filesAfterMs <= filesBeforeMs + 1)) {
+        throw new Error(
+          `Milestone ${ms.id} failed completion gate: workspace only has ${filesAfterMs} source file(s) after execution (expected full bottom-up layer implementation).`,
         );
       }
 
@@ -1230,7 +1247,7 @@ export async function runAutonomousPipeline(
       const s5 = await cleanRoomStreamCall({
         stageName: 'stage5-formal-verify-codegen',
         model,
-        thinkingLevel: 'MEDIUM',
+        thinkingLevel: 'HIGH',
         systemPrompt: stage5System,
         userPrompt: [
           `## PROBED LOCAL ENVIRONMENT & BUILT OUTPUTS\n${updatedEnvFacts}`,

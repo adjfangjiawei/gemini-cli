@@ -346,6 +346,7 @@ export * from './voice/whisperModelManager.js';
 export { isBinaryAvailable } from './utils/binaryCheck.js';
 export {
   materializeStreamingWriteBlocks,
+  StreamingIncrementalMaterializer,
   type MaterializedFileInfo,
   type StreamingMaterializeResult,
 } from './utils/streamingFileMaterializer.js';

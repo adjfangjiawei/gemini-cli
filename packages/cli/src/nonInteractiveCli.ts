@@ -39,7 +39,7 @@ import {
   OTHER_BLOCKED_MESSAGE,
   TRUE_EMPTY_RESPONSE_MESSAGE,
   normalizeError,
-  materializeStreamingWriteBlocks,
+  StreamingIncrementalMaterializer,
 } from '@google/gemini-cli-core';
 
 import type { Content, Part } from '@google/genai';
@@ -357,14 +357,18 @@ export async function runNonInteractive(
       );
       let currentDeepThinkPhase = totalDeepThinkPhases > 0 ? 1 : 0;
       const originalThinkingLevel = process.env['GEMINI_THINKING_LEVEL'];
+      const hasPreloadedCtx = input.includes('<preloaded_context>');
       if (totalDeepThinkPhases > 0) {
         process.stderr.write(
           `[DeepThink] Multi-phase Think-Before-Act enabled (${totalDeepThinkPhases} HIGH thinking phase(s) -> Execution phase, KV prefix preserved)\n`,
         );
+        const phase1ReadRule = hasPreloadedCtx
+          ? '**ZERO EXPLORATORY TOOL CALLS IN PHASE 1:** All environment facts, formal specifications, and current codebase logic IR are ALREADY preloaded in `<preloaded_context>` above. DO NOT issue ANY `batch_ops` / `read_file` / shell probe calls in Phase 1—immediately output your COMPLETE, EXHAUSTIVE Bottom-Up Engineering Design Blueprint & Proof in this single turn!'
+          : '**STRICT ANTI-SHORT-CALL DISCIPLINE:** You may issue **AT MOST ONE** comprehensive read-only `batch_ops({ reads: [...], commands: [...] })` call if any exact raw lines or repo reference checks are still needed—pack EVERY single read and inspection command into that ONE batch, then immediately output your COMPLETE, EXHAUSTIVE Bottom-Up Engineering Design Blueprint & Proof.';
         query = [
           ...query,
           {
-            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — THINK COMPLETELY BEFORE WRITING ANY CODE]\nDo NOT write, edit, or delete any files in this phase.\n**STRICT ANTI-SHORT-CALL DISCIPLINE:** You may issue **AT MOST ONE** comprehensive read-only \`batch_ops({ reads: [...], commands: [...] })\` call if any exact raw lines or repo reference checks are still needed—pack EVERY single read and inspection command you could possibly want into that ONE batch (NEVER trickle 2, 3, 4, or 5 small sequential read/shell turns!). Immediately after that single batch returns (or immediately if you already have all facts), output your complete, exhaustive, zero-ambiguity Engineering Design Blueprint & Proof covering EVERY file to create/modify/delete, exact data/interface schemas, exact module dependency DAG, exact root-cause fixes for all compile/runtime issues, and exact build verification commands. Then stop without calling write tools so execution runs cleanly in the next phase with full KV cache reuse.`,
+            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — THINK COMPLETELY BEFORE WRITING ANY CODE]\nDo NOT write, edit, or delete any files in this phase.\n${phase1ReadRule}\nCover EVERY permanent file to create/modify in strict bottom-up dependency order (ZERO demo stubs, ZERO throwaway executables/build scripts), exact data/interface schemas, exact module dependency DAG, and exact library/target build verification command. Then stop without calling write tools so execution runs cleanly in the next phase with full KV cache reuse.`,
           },
         ];
       }
@@ -374,6 +378,9 @@ export async function runNonInteractive(
       let turnCount = 0;
       let phase1ReadBatches = 0;
       let consecutiveShortTurns = 0;
+      let streamDropRecoveries = 0;
+      const MAX_STREAM_DROP_RECOVERIES = 4;
+      const flushedAcrossRecoveries: string[] = [];
       let invalidStreamError: string | undefined;
       const warnings: string[] = [];
       while (true) {
@@ -395,15 +402,28 @@ export async function runNonInteractive(
         );
 
         let responseText = '';
-        let turnRawText = '';
+        const inExecutionPhase =
+          currentDeepThinkPhase === 0 ||
+          currentDeepThinkPhase > totalDeepThinkPhases;
+        const liveMaterializer = inExecutionPhase
+          ? new StreamingIncrementalMaterializer(config.getTargetDir())
+          : null;
+        invalidStreamError = undefined;
+
         for await (const event of responseStream) {
           if (abortController.signal.aborted) {
             handleCancellationError(config, abortExitCode);
           }
 
           if (event.type === GeminiEventType.Content) {
-            if (event.value) {
-              turnRawText += event.value;
+            if (event.value && liveMaterializer) {
+              const newlyFlushed = liveMaterializer.feed(event.value);
+              for (const f of newlyFlushed) {
+                flushedAcrossRecoveries.push(f.relPath);
+                process.stderr.write(
+                  `[StreamingFileMaterializer:LIVE] Flushed ${f.relPath} (${f.lines}L)\n`,
+                );
+              }
             }
             const isRaw =
               config.getRawOutput() || config.getAcceptRawOutputRisk();
@@ -571,17 +591,41 @@ export async function runNonInteractive(
           }
         }
 
-        const inExecutionPhase =
-          currentDeepThinkPhase === 0 ||
-          currentDeepThinkPhase > totalDeepThinkPhases;
-        const streamMat = inExecutionPhase
-          ? materializeStreamingWriteBlocks(turnRawText, config.getTargetDir())
+        const streamMat = liveMaterializer
+          ? liveMaterializer.finalize()
           : { written: [], rejected: [], hasUnclosedBlock: false };
         if (streamMat.written.length > 0 || streamMat.rejected.length > 0) {
           const totalLoc = streamMat.written.reduce((a, f) => a + f.lines, 0);
           process.stderr.write(
-            `[StreamingFileMaterializer] Wrote ${streamMat.written.length} file(s) (${totalLoc} LOC)${streamMat.rejected.length > 0 ? `, rejected=${streamMat.rejected.length}` : ''}${streamMat.hasUnclosedBlock ? `, UNCLOSED=${streamMat.unclosedPath}` : ''}\n`,
+            `[StreamingFileMaterializer] Turn total: ${streamMat.written.length} file(s) (${totalLoc} LOC)${streamMat.rejected.length > 0 ? `, rejected=${streamMat.rejected.length}` : ''}${streamMat.hasUnclosedBlock ? `, UNCLOSED=${streamMat.unclosedPath}` : ''}\n`,
           );
+        }
+
+        // Automatic mid-stream 502 / transient drop recovery: preserve all LIVE-flushed
+        // files on disk and seamlessly resume from the exact unclosed file!
+        if (
+          invalidStreamError &&
+          inExecutionPhase &&
+          streamDropRecoveries < MAX_STREAM_DROP_RECOVERIES
+        ) {
+          streamDropRecoveries++;
+          const alreadyDone = Array.from(new Set(flushedAcrossRecoveries));
+          process.stderr.write(
+            `[StreamingFileMaterializer:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop (${invalidStreamError}); ${alreadyDone.length} file(s) already safely on disk.\n`,
+          );
+          const resumeMsg = [
+            `[STREAM DROP RECOVERY ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}]`,
+            `A transient upstream network/502 error interrupted your previous stream.`,
+            alreadyDone.length > 0
+              ? `These completed files are ALREADY safely flushed on disk (DO NOT re-emit them): ${alreadyDone.join(', ')}`
+              : `No files were completed before the drop.`,
+            streamMat.hasUnclosedBlock
+              ? `Your stream was cut off mid-file inside \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\`. Emit the COMPLETE \`<<<WRITE_FILE: ${streamMat.unclosedPath} >>>\` block and all remaining files for this milestone right now, then run the real build verification command via \`batch_ops({ commands: [...] })\`.`
+              : `Continue emitting all remaining files for this milestone via \`<<<WRITE_FILE: ... >>>\` blocks, then run the real build verification command via \`batch_ops({ commands: [...] })\`.`,
+          ].join('\n');
+          invalidStreamError = undefined;
+          currentMessages = [{ role: 'user', parts: [{ text: resumeMsg }] }];
+          continue;
         }
 
         if (toolCallRequests.length > 0) {
@@ -766,7 +810,7 @@ export async function runNonInteractive(
           } else {
             const execThinkingLevel =
               process.env['GEMINI_EXEC_THINKING_LEVEL']?.trim().toUpperCase() ||
-              'MEDIUM';
+              'HIGH';
             process.env['GEMINI_THINKING_LEVEL'] = execThinkingLevel;
             process.stderr.write(
               `[DeepThink] All ${totalDeepThinkPhases} thinking phase(s) complete -> entering EXECUTION phase (thinkingLevel=${execThinkingLevel}, KV prefix preserved)\n`,
@@ -816,6 +860,11 @@ export async function runNonInteractive(
         } else {
           if (originalThinkingLevel !== undefined) {
             process.env['GEMINI_THINKING_LEVEL'] = originalThinkingLevel;
+          }
+          if (invalidStreamError) {
+            throw new Error(
+              `Non-interactive turn failed with unrecovered stream error: ${invalidStreamError}`,
+            );
           }
           // Emit final result event for streaming JSON
           if (streamFormatter) {

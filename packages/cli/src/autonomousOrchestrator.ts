@@ -277,18 +277,29 @@ async function cleanRoomStreamCall(opts: {
       : new AbortController();
 
     const contents = isCont
-      ? [
-          { role: 'user', parts: [{ text: opts.userPrompt }] },
-          { role: 'model', parts: [{ text: fullText }] },
-          {
-            role: 'user',
-            parts: [
-              {
-                text: `Your previous output hit MAX_TOKENS mid-stream. Continue VERBATIM from the exact next character after:\n<<<TAIL_ANCHOR>>>\n${fullText.slice(-1500)}\n<<<END_TAIL_ANCHOR>>>\nDo NOT repeat already emitted text, do NOT add greetings or markdown wrappers, finish all remaining lines and closing fences cleanly.`,
-              },
-            ],
-          },
-        ]
+      ? fullText.length > 0
+        ? [
+            { role: 'user', parts: [{ text: opts.userPrompt }] },
+            { role: 'model', parts: [{ text: fullText }] },
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Your previous output was interrupted (${finishReason ?? 'STREAM_TIMEOUT'}) mid-stream. Continue VERBATIM from the exact next character after:\n<<<TAIL_ANCHOR>>>\n${fullText.slice(-1500)}\n<<<END_TAIL_ANCHOR>>>\nDo NOT repeat already emitted text, do NOT add greetings or markdown wrappers, finish all remaining lines and closing fences cleanly.`,
+                },
+              ],
+            },
+          ]
+        : [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `${opts.userPrompt}\n\n<prior_reasoning_checkpoint>\nYour previous stream hit an upstream 600s timeout while finishing deep thinking before outputting final text. Your completed reasoning notes are preserved below—DO NOT re-derive from scratch; immediately output the COMPLETE, exhaustive final specification/document right now!\n\n${fullThought.slice(-36000)}\n</prior_reasoning_checkpoint>`,
+                },
+              ],
+            },
+          ]
       : [{ role: 'user', parts: [{ text: opts.userPrompt }] }];
 
     const payload = {
@@ -455,7 +466,16 @@ async function cleanRoomStreamCall(opts: {
     if (opts.steer) opts.steer.emit('stage', doneMsg);
     else process.stderr.write(`${doneMsg}\n`);
 
-    if (finishReason !== 'MAX_TOKENS') break;
+    if (finishReason === 'STOP' && fullText.trim().length > 0) break;
+    const contMsg = `[AutoPipeline:${subStage}] Incomplete stream (finish=${finishReason}, textChars=${fullText.length}, thoughtChars=${fullThought.length}) -> launching seamless continuation (${attempt + 1}/${maxCont})...`;
+    if (opts.steer) opts.steer.emit('info', contMsg);
+    else process.stderr.write(`${contMsg}\n`);
+  }
+
+  if (fullText.trim().length === 0) {
+    throw new Error(
+      `[AutoPipeline:${opts.stageName}] Failed: produced 0 output characters across ${maxCont + 1} attempts (last finishReason=${finishReason}).`,
+    );
   }
 
   await fs.writeFile(path.join(opts.outDir, `${opts.stageName}.md`), fullText, 'utf8');
@@ -975,6 +995,14 @@ export async function runAutonomousPipeline(
           });
           stage1Text = s1.text;
           const parsed = parseMilestones(stage1Text);
+          if (
+            stage1Text.trim().length < 500 ||
+            (state.input.length >= 2000 && parsed.length === 0)
+          ) {
+            throw new Error(
+              `Stage-1 Formal Spec incomplete (len=${stage1Text.length}, parsedMilestones=${parsed.length}); refusing to fall back to dummy M1.`,
+            );
+          }
           state.milestones =
             parsed.length > 0
               ? parsed

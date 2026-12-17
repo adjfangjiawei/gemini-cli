@@ -76,6 +76,10 @@ export interface PipelineCheckpointState {
   dumpDir: string;
   status: 'running' | 'paused' | 'completed' | 'failed';
   input: string;
+  stage1aDone?: boolean;
+  stage1aAuditRound?: number;
+  stage1aConverged?: boolean;
+  stage1bCompletedBatches?: number[];
   stage1Done: boolean;
   milestones: Milestone[];
   completedMilestones: string[];
@@ -256,6 +260,7 @@ async function cleanRoomStreamCall(opts: {
   traceFile: string;
   steer?: AutonomousSteerController;
   maxContinuations?: number;
+  readablePath?: string;
 }): Promise<CleanRoomResult> {
   const { baseUrl, apiKey } = getApiConnection();
   const maxCont = opts.maxContinuations ?? 3;
@@ -266,6 +271,7 @@ async function cleanRoomStreamCall(opts: {
   let lastPromptTokens = 0;
   let totalCandidatesTokens = 0;
   let finishReason: string | null = null;
+  let continuationToken: string | null = null;
 
   for (let attempt = 0; attempt <= maxCont; attempt++) {
     const isCont = attempt > 0;
@@ -302,7 +308,7 @@ async function cleanRoomStreamCall(opts: {
           ]
       : [{ role: 'user', parts: [{ text: opts.userPrompt }] }];
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: opts.systemPrompt }] },
       contents,
       generationConfig: {
@@ -313,6 +319,9 @@ async function cleanRoomStreamCall(opts: {
         },
       },
     };
+    if (isCont && continuationToken) {
+      payload['continuationToken'] = continuationToken;
+    }
 
     const dumpPrefix = path.join(opts.outDir, subStage);
     await fs.writeFile(
@@ -380,6 +389,8 @@ async function cleanRoomStreamCall(opts: {
           if (!rawJson || rawJson === '[DONE]') continue;
           let obj: {
             usageMetadata?: Record<string, number>;
+            continuationToken?: string;
+            continuation_token?: string;
             candidates?: Array<{
               finishReason?: string;
               content?: { parts?: Array<{ text?: string; thought?: boolean }> };
@@ -391,7 +402,18 @@ async function cleanRoomStreamCall(opts: {
             continue;
           }
           chunks++;
-          if (obj.usageMetadata) usage = obj.usageMetadata;
+          if (typeof obj.continuationToken === 'string' && obj.continuationToken.length > 0) {
+            continuationToken = obj.continuationToken;
+          } else if (typeof obj.continuation_token === 'string' && obj.continuation_token.length > 0) {
+            continuationToken = obj.continuation_token;
+          }
+          if (obj.usageMetadata) {
+            for (const [k, v] of Object.entries(obj.usageMetadata)) {
+              if (typeof v === 'number' && v > 0) {
+                usage[k] = v;
+              }
+            }
+          }
           for (const c of obj.candidates || []) {
             if (c.finishReason) finishReason = c.finishReason;
             for (const p of c.content?.parts || []) {
@@ -447,6 +469,23 @@ async function cleanRoomStreamCall(opts: {
       'utf8',
     );
 
+    const responseMd = [
+      `# ${subStage}`,
+      '',
+      `- **Timestamp**: ${new Date().toISOString()}`,
+      `- **Model**: \`${opts.model}\` | **ThinkingLevel**: \`${activeThinking}\` | **Duration**: ${Math.round(durationMs / 1000)}s | **Finish**: \`${finishReason ?? 'UNKNOWN'}\``,
+      `- **Tokens**: in=${lastPromptTokens} (cached=${usage['cachedContentTokenCount'] ?? 0}), out=${candTok}`,
+      '',
+      ...(thought.trim().length > 0
+        ? ['## Thinking', '', thought.trim(), '', '---', '']
+        : []),
+      '## Output',
+      '',
+      text.trim(),
+      '',
+    ].join('\n');
+    await fs.writeFile(`${dumpPrefix}-response.md`, responseMd, 'utf8');
+
     const traceEntry = {
       timestamp: new Date().toISOString(),
       role: 'autonomous_pipeline',
@@ -479,6 +518,22 @@ async function cleanRoomStreamCall(opts: {
   }
 
   await fs.writeFile(path.join(opts.outDir, `${opts.stageName}.md`), fullText, 'utf8');
+  if (opts.readablePath) {
+    await fs.mkdir(path.dirname(opts.readablePath), { recursive: true });
+    const readableDoc = [
+      `# ${opts.stageName}`,
+      '',
+      `- **Model**: \`${opts.model}\` | **ThinkingLevel**: \`${opts.thinkingLevel}\` | **Duration**: ${Math.round(totalDurationMs / 1000)}s | **Finish**: \`${finishReason ?? 'UNKNOWN'}\``,
+      `- **Tokens**: in=${lastPromptTokens}, out=${totalCandidatesTokens} | **Text**: ${fullText.length} chars | **Thought**: ${fullThought.length} chars`,
+      '',
+      ...(fullThought.trim().length > 0
+        ? ['<details>', '<summary>Deep Thinking Process (click to expand)</summary>', '', fullThought.trim(), '', '</details>', '', '---', '']
+        : []),
+      fullText.trim(),
+      '',
+    ].join('\n');
+    await fs.writeFile(opts.readablePath, readableDoc, 'utf8');
+  }
   return {
     text: fullText,
     thought: fullThought,
@@ -996,6 +1051,13 @@ export interface Milestone {
   body: string;
 }
 
+export interface SubsystemBlock {
+  id: string;
+  title: string;
+  body: string;
+  componentCount: number;
+}
+
 function parseMilestones(specText: string): Milestone[] {
   const re =
     /<<<MILESTONE:\s*([^|\n]+?)\s*\|\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_MILESTONE>>>/g;
@@ -1009,6 +1071,90 @@ function parseMilestones(specText: string): Milestone[] {
     });
   }
   return out;
+}
+
+function parseSubsystems(specText: string): SubsystemBlock[] {
+  const re =
+    /<<<SUBSYSTEM:\s*([^|\n]+?)\s*\|\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_SUBSYSTEM>>>/g;
+  const out: SubsystemBlock[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(specText)) !== null) {
+    const body = m[3].trim();
+    const explicitCompMatches = body.match(/^\s*[-*]\s*(?:\*\*)?(?:C|COMP|Component)[_\s-]?\d+\b/gim);
+    const fileStemSet = new Set<string>();
+    const pathRe =
+      /`([A-Za-z0-9_./-]+\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|ixx|rs|go|ts|tsx|js|py|lua))`/g;
+    let pm: RegExpExecArray | null;
+    while ((pm = pathRe.exec(body)) !== null) {
+      const base = path.posix.basename(pm[1].replaceAll('\\', '/'));
+      const stem = base.replace(/\.[^.]+$/, '').toLowerCase();
+      if (stem) fileStemSet.add(stem);
+    }
+    const componentCount = Math.max(
+      1,
+      explicitCompMatches ? explicitCompMatches.length : fileStemSet.size,
+    );
+    out.push({
+      id: m[1].trim(),
+      title: m[2].trim(),
+      body,
+      componentCount,
+    });
+  }
+  return out;
+}
+
+function groupSubsystemsIntoBatches(
+  subsystems: SubsystemBlock[],
+  targetPerBatch = 22,
+  maxPerBatch = 30,
+): SubsystemBlock[][] {
+  const batches: SubsystemBlock[][] = [];
+  let cur: SubsystemBlock[] = [];
+  let curCount = 0;
+  for (const sub of subsystems) {
+    if (
+      cur.length > 0 &&
+      (curCount + sub.componentCount > maxPerBatch ||
+        (curCount >= targetPerBatch && curCount + sub.componentCount > targetPerBatch + 4))
+    ) {
+      batches.push(cur);
+      cur = [];
+      curCount = 0;
+    }
+    cur.push(sub);
+    curCount += sub.componentCount;
+  }
+  if (cur.length > 0) batches.push(cur);
+  return batches;
+}
+
+function buildCompactStage1Summary(
+  stage1ArchText: string,
+  fullStage1Text: string,
+  milestones: Milestone[],
+  maxBytes = 220_000,
+): string {
+  if (Buffer.byteLength(fullStage1Text, 'utf8') <= maxBytes) {
+    return fullStage1Text;
+  }
+  const indexLines = milestones.map((m) => {
+    const files = new Set<string>();
+    const re =
+      /`([A-Za-z0-9_./-]+\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|ixx|rs|go|ts|tsx|js|py|lua|cmake|txt))`/g;
+    let fm: RegExpExecArray | null;
+    while ((fm = re.exec(m.body)) !== null) {
+      files.add(fm[1]);
+      if (files.size >= 4) break;
+    }
+    return `- **${m.id}: ${m.title}** (${[...files].join(', ') || 'component'})`;
+  });
+  return [
+    stage1ArchText,
+    '',
+    `## Complete Expanded Milestone Index (${milestones.length} Single-Responsibility Components)`,
+    ...indexLines,
+  ].join('\n');
 }
 
 function materializeVerifyFiles(
@@ -1174,93 +1320,476 @@ export async function runAutonomousPipeline(
       latestIrStats,
     );
 
-    // ── STAGE 1: Clean-Room Formal Specification & Milestone Contract (ZERO code) ──
+    // ── STAGE 1: Hierarchical Clean-Room Formal Specification & Fine-Grained Topology (ZERO code) ──
+    const stage1aPath = path.join(state.outDir, 'stage1a-architecture.md');
     const stage1Path = path.join(state.outDir, 'stage1-formal-spec.md');
+    let stage1ArchText = '';
     let stage1Text = '';
+
     if (state.stage1Done && fsSync.existsSync(stage1Path)) {
       stage1Text = await fs.readFile(stage1Path, 'utf8');
-      steer.emit('info', '[AutoPipeline:stage1] Restored Stage-1 Formal Spec from checkpoint.');
+      stage1ArchText = fsSync.existsSync(stage1aPath)
+        ? await fs.readFile(stage1aPath, 'utf8')
+        : stage1Text;
+      steer.emit(
+        'info',
+        `[AutoPipeline:stage1] Restored Stage-1 Formal Spec from checkpoint (${state.milestones.length} milestones).`,
+      );
     } else {
-      const stage1System = [
-        'You are Stage-1 Clean-Room Formal Specification Architect.',
+      // ── STAGE 1A: Global Architecture, Contracts, Invariants & Fine-Grained Single-Responsibility File Topology ──
+      // CRITICAL: NEVER mention any follow-up audit/refinement rounds here! Treat Round 0 as the ONE AND ONLY
+      // final shot so the model gives 100% effort upfront without slacking off!
+      const stage1aSystem = [
+        'You are Stage-1A Clean-Room Formal Specification & Fine-Grained System Architect.',
         'You are given ONLY the user requirements and local toolchain facts — ZERO source code.',
-        'Produce a rigorous, exhaustive, zero-ambiguity External Formal Specification & STRICT BOTTOM-UP Layered Execution Contract:',
-        '1. Exact System Architecture, Module/Directory Topology, Permanent Modular Build System, and Public API/Protocol Contracts.',
-        '2. **STRICT BOTTOM-UP FINAL-QUALITY CONSTRUCTION (ZERO DEMO-FIRST PROTOTYPING!):**',
+        'Treat this as your ONE AND ONLY FINAL architectural submission — make every decision, abstraction, interface, and file boundary 100% exhaustive, fine-grained, and production-ready right now!',
+        'Produce a rigorous, exhaustive, zero-ambiguity External Formal Specification & STRICT BOTTOM-UP Layered Architecture Contract:',
+        '1. **Strict Acyclic Subsystem Layering DAG & Permanent Modular Build System (ZERO DEMO-FIRST PROTOTYPING!)**:',
         '   - NEVER design a "demo / toy prototype first, then rewrite iteratively" workflow!',
         '   - NEVER schedule a throwaway entry point or temporary simplified build file in early milestones just to produce a fake early demo!',
-        '   - Instead, decompose the project into a **Strict Bottom-Up Layered Module DAG**:',
-        '     * Each subsystem owns its OWN permanent, final-quality build/package definition wired cleanly into the project root build system.',
-        '     * Every bottom-up Milestone writes ONLY permanent, final-quality source files for that dependency layer and builds/verifies its **own real module/library target(s)** with ZERO stubs and ZERO rewriting of earlier layers!',
-        '     * The top-level final executable/application entry point is assembled ONLY in the final top Milestone once every lower layer is 100% finalized.',
-        '3. Complete Formal Invariants (`I1..Ik`) and Forbidden Anti-Patterns (`P1..Pm`), each mathematically falsifiable.',
-        '4. External Formal Verification Requirements (Positive Proof Gates `V1..Vq` + Mandatory Negative Counterexample/Mutation Proofs `N1..Nr`).',
-        '5. Concrete Strict Bottom-Up Single-Concern Milestone Schedule wrapped strictly as:',
-        '   <<<MILESTONE: M1 | Short Title>>>',
-        '   - Exact permanent files to implement for THIS single-concern cohesive component (**STRICTLY AT MOST 1–2 primary source files per milestone** — e.g., 1 single complex file, OR 1 paired interface + implementation, plus at most 1 tiny build-registration file when needed — NEVER schedule 3+ heavy source files or multiple unrelated utilities into a single milestone!).',
-        '   - Exact public interfaces, internal data/state contracts, and behavioral invariants.',
-        '   - **Production Capability Inventory (`C1..Cm`)**: enumerate EVERY real operational mechanism, lifecycle/reclamation/eviction policy, concurrency/isolation behavior, hot/cold path separation, observability/diagnostic hook, and failure/recovery mode that distinguishes a true battle-tested production component from a shallow textbook demo.',
-        '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every domain-relevant boundary condition, malformed input, overflow/limit, resource exhaustion, partial failure, concurrency/state hazard, and degenerate case that MUST be rigorously handled in code.',
-        '   - Exact module/target build verification command (using the probed local toolchain environment).',
-        '   <<<END_MILESTONE>>>',
-        '   **SINGLE-COMPONENT / MAX 1–2 PRIMARY FILES PER MILESTONE RULE (ANTI-DEMO / ANTI-COMPRESSION):** NEVER ask the implementer to write too much code in one shot! Cramming 4–18 files into a single milestone forces the implementer to rush and compress every file into a shallow toy demo. Instead, dedicate ONE milestone to ONE cohesive component of **AT MOST 1–2 primary source files** (e.g., 1 interface + 1 implementation, or 1 standalone complex module). For small tasks emit 1–2 milestones; for medium projects emit 8–20; for large multi-subsystem systems emit as many strict bottom-up single-component milestones as there are distinct components (e.g., 35–80+ focused 1–2 file milestones) so EVERY single file receives its own dedicated exhaustive planning, adversarial anti-demo critique, and unhurried full-depth implementation on the shared KV-cached session.',
-        '6. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
+        '   - Decompose the system into an acyclic bottom-up Subsystem DAG where each subsystem owns its OWN permanent, final-quality build/package definition wired cleanly into the project root build system, and the top-level final executable/application entry point is assembled ONLY at the very top layer once every lower layer is 100% finalized.',
+        '2. **STRICT SINGLE-RESPONSIBILITY FINE-GRAINED FILE DECOMPOSITION (ANTI-GOD-FILE / ANTI-UMBRELLA-FILE LAW)**:',
+        '   - **One distinct algorithm, data structure, codec/serializer, execution operator, state machine, protocol handler, storage/resource manager, or service = ONE dedicated cohesive module** (e.g., its own dedicated interface + implementation file pair, or its own standalone source file).',
+        '   - **EXPLICITLY FORBIDDEN**: NEVER merge multiple independent algorithms, data structures, codecs, operators, type families, or unrelated utilities into a single umbrella/kitchen-sink/god file! NEVER create catch-all `utils.*` / `misc.*` / `helpers.*` dumping grounds or combine 3–6 distinct mechanisms into one combined file just to shrink the file count.',
+        '   - **NATURAL INDUSTRIAL GRANULARITY (ZERO ARTIFICIAL UPPER CAP)**: Match the fine-grained modularity of mature industrial open-source repositories where every file owns one clear responsibility so the implementer can dedicate full engineering depth to each mechanism without compressing or cutting corners. A tiny utility naturally has a handful of files; a medium library has dozens; a large multi-subsystem industrial system naturally decomposes into as many fine-grained single-responsibility files and subsystems as its architectural complexity genuinely requires — NEVER artificially coarsen or merge files to fit a small milestone count!',
+        '3. **Exact Complete Directory & File Topology** (list EVERY permanent file across every subsystem), **Public API / Binary / Wire / CLI Contracts**, **Mathematically Falsifiable Formal Invariants (`I1..Ik`)**, **Forbidden Anti-Patterns (`P1..Pm`)**, and **External Formal Verification Proof Gates (`V1..Vq` Positive + `N1..Nr` Mandatory Negative Counterexample/Mutation Proofs)**.',
+        '4. **Scale-Adaptive Output Format (AUTOMATICALLY PREVENTS OUTPUT COMPRESSION)**:',
+        '   - **Case A — Small / Single-Subsystem Task (<= 12 fine-grained single-responsibility components total)**: Emit the exhaustive `<<<MILESTONE: M1 | Short Title>>> ... <<<END_MILESTONE>>>` blocks directly right here (strictly 1 single-responsibility component = at most 1–2 primary source files per milestone, each with interfaces, `C1..Cm` production capability inventory, `E1..Ek` boundary checklist, and real build verification command).',
+        '   - **Case B — Multi-Subsystem / Large Architecture (> 12 fine-grained single-responsibility components)**: Do **NOT** cram per-milestone expansions into this document (doing so creates output-length pressure that tempts you to merge files into god-files!). Instead, emit the COMPLETE fine-grained directory tree and EVERY subsystem in strict bottom-up topological order wrapped strictly as:',
+        '     <<<SUBSYSTEM: S1 | Subsystem Name>>>',
+        '     - Build Target & Build Definition File: <exact permanent target and build file>',
+        '     - Dependencies: <strictly lower layers only>',
+        '     - Fine-Grained Single-Responsibility Components (1 distinct mechanism = 1 component = at most 1–2 primary source files; NEVER bundle multiple independent mechanisms into one component):',
+        '       - C1: `<exact file path(s)>` — <exact single responsibility, key data structures/algorithms, and coupling contract>',
+        '       - C2: `<exact file path(s)>` — <exact single responsibility, key data structures/algorithms, and coupling contract>',
+        '       ...',
+        '     <<<END_SUBSYSTEM>>>',
+        '5. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
       ].join('\n');
 
-      while (!state.stage1Done) {
-        await absorbPendingSteering();
-        try {
-          const s1 = await cleanRoomStreamCall({
-            stageName: 'stage1-formal-spec',
-            model,
-            thinkingLevel: 'HIGH',
-            systemPrompt: stage1System,
-            userPrompt: `## LOCAL ENVIRONMENT & TOOLCHAIN FACTS\n${envFacts}\n\n## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
-            outDir: state.outDir,
-            traceFile: state.traceFile,
-            steer,
-            maxContinuations: 5,
-          });
-          stage1Text = s1.text;
-          const parsed = parseMilestones(stage1Text);
-          if (
-            stage1Text.trim().length < 500 ||
-            (state.input.length >= 2000 && parsed.length === 0)
-          ) {
-            throw new Error(
-              `Stage-1 Formal Spec incomplete (len=${stage1Text.length}, parsedMilestones=${parsed.length}); refusing to fall back to dummy M1.`,
-            );
+      if (state.stage1aDone && fsSync.existsSync(stage1aPath)) {
+        stage1ArchText = await fs.readFile(stage1aPath, 'utf8');
+        steer.emit('info', '[AutoPipeline:stage1a] Restored Stage-1A Global Architecture & Topology from checkpoint.');
+      } else {
+        while (!state.stage1aDone) {
+          await absorbPendingSteering();
+          try {
+            const s1a = await cleanRoomStreamCall({
+              stageName: 'stage1a-architecture',
+              model,
+              thinkingLevel: 'HIGH',
+              systemPrompt: stage1aSystem,
+              userPrompt: `## LOCAL ENVIRONMENT & TOOLCHAIN FACTS\n${envFacts}\n\n## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
+              outDir: state.outDir,
+              traceFile: state.traceFile,
+              steer,
+              maxContinuations: 5,
+              readablePath: path.join(readableDir, '00-stage1a-r00-initial.md'),
+            });
+            stage1ArchText = s1a.text;
+            const parsedSubs = parseSubsystems(stage1ArchText);
+            const parsedDirectMs = parseMilestones(stage1ArchText);
+            if (
+              stage1ArchText.trim().length < 500 ||
+              (state.input.length >= 2000 &&
+                parsedSubs.length === 0 &&
+                parsedDirectMs.length === 0)
+            ) {
+              throw new Error(
+                `Stage-1A Architecture Spec incomplete (len=${stage1ArchText.length}, subsystems=${parsedSubs.length}, milestones=${parsedDirectMs.length}); refusing to fall back to dummy M1.`,
+              );
+            }
+            state.stage1aDone = true;
+            state.stage1aAuditRound = 0;
+            state.stage1aConverged = false;
+            state.stage1bCompletedBatches = state.stage1bCompletedBatches ?? [];
+            await savePipelineState(rootDir, state);
+          } catch (err) {
+            if (err instanceof ImmediateSteerInterrupt) {
+              steer.consumeImmediate();
+              state.steeringLog.push(err.steerMessage);
+              await savePipelineState(rootDir, state);
+              steer.emit('steer', '[AutoPipeline:stage1a] Re-running Stage-1A Architecture with your immediate correction...');
+              continue;
+            }
+            throw err;
           }
-          state.milestones =
-            parsed.length > 0
-              ? parsed
-              : [
-                  {
-                    id: 'M1',
-                    title: 'Complete Production Implementation',
-                    body: 'Implement 100% of the production codebase specified in Stage-1 Formal Specification and verify clean compilation.',
-                  },
-                ];
-          state.stage1Done = true;
-          await savePipelineState(rootDir, state);
+        }
+      }
+
+      // ── STAGE 1A ROLLING ARCHITECTURAL AUDIT & DEEPENING LOOP (HIDDEN FROM MODEL!) ──
+      // Never disclose total/remaining rounds to the model so it never slacks off on any pass.
+      // Continuously rolls the latest architecture back through an independent Principal-Architect
+      // critique until coarse/god files, overloaded components, missing abstractions, and
+      // requirement gaps are genuinely driven to ZERO (up to maxAuditRounds, default 10 for large systems).
+      let subsystems = parseSubsystems(stage1ArchText);
+      const initialDirectMs = parseMilestones(stage1ArchText);
+      const initialTotalComps = subsystems.reduce((s, b) => s + b.componentCount, 0);
+
+      const isLargeArch = subsystems.length >= 4 || initialTotalComps >= 20;
+      const isMediumArch = !isLargeArch && subsystems.length >= 2;
+      const minAuditRounds = isLargeArch
+        ? Math.max(0, Number(process.env['GEMINI_STAGE1_MIN_AUDIT_ROUNDS'] ?? '3'))
+        : isMediumArch
+          ? Math.max(0, Number(process.env['GEMINI_STAGE1_MIN_AUDIT_ROUNDS'] ?? '1'))
+          : 0;
+      const maxAuditRounds = isLargeArch
+        ? Math.max(minAuditRounds, Number(process.env['GEMINI_STAGE1_MAX_AUDIT_ROUNDS'] ?? '10'))
+        : isMediumArch
+          ? Math.max(minAuditRounds, Number(process.env['GEMINI_STAGE1_MAX_AUDIT_ROUNDS'] ?? '5'))
+          : 0;
+
+      if (
+        maxAuditRounds > 0 &&
+        !state.stage1aConverged &&
+        subsystems.length > 0 &&
+        initialDirectMs.length < Math.max(1, Math.floor(initialTotalComps * 0.8))
+      ) {
+        // CRITICAL: Prompt NEVER mentions round numbers, caps, or remaining retries!
+        const stage1aAuditSystem = [
+          'You are an Independent Principal Systems Architect conducting a ruthless final Architecture & Granularity Gate Audit.',
+          'You are given the complete User Requirements, Local Toolchain Facts, and the current candidate Architecture & Fine-Grained Subsystem Blueprint.',
+          'Treat this revision as the FINAL sign-off gate before implementation begins — do NOT leave any flaw for later!',
+          'Systematically audit the candidate blueprint across ALL FIVE mandatory structural dimensions:',
+          '1. **Coarse File Granularity & God-File Audit**: Inspect EVERY subsystem and EVERY file/component (`C*`). Identify EVERY file that bundles multiple distinct algorithms, data structures, codecs, operators, state machines, protocol handlers, or unrelated responsibilities into one umbrella/kitchen-sink file. SPLIT every such file into focused, cohesive single-responsibility modules!',
+          '2. **Overloaded Component Audit**: Identify EVERY single component whose implementation complexity is still too heavy to write at full battle-tested industrial depth in 1–2 files without cutting corners or compressing into a shallow demo. SPLIT it into clean collaborating single-responsibility modules!',
+          '3. **Missing Abstractions & Decoupling Audit**: Identify repeated cross-module patterns, shared low-level primitives, policy/strategy interfaces, error/diagnostic contracts, or hidden coupling/cycles that MUST be abstracted into explicit interfaces or dedicated shared foundational modules, and update the acyclic bottom-up Subsystem DAG cleanly!',
+          '4. **Missing Requirements & Operational Mechanisms Audit**: Cross-check EVERY sentence of the User Requirements against the blueprint. Find EVERY missing functional requirement, edge case, failure/recovery path, resource lifecycle/reclamation/eviction/backpressure policy, concurrency/isolation rule, binary/wire/CLI contract, invariant (`I*`), anti-pattern (`P*`), or verification gate (`V*`/`N*`), and fill EVERY gap completely!',
+          '5. **Specification Precision & Anti-Ambiguity Audit**: Replace any vague hand-waving with exact data layouts, state transition rules, lock-ordering/concurrency invariants, error propagation contracts, and exact file-level coupling contracts.',
+          '',
+          '**STRICT MONOTONIC EXPANSION & ZERO-TRUNCATION OUTPUT FORMAT**:',
+          '1. Start with `## Architectural Audit Findings` enumerating EVERY concrete god-file split, overloaded component split, newly extracted abstraction, and filled gap (or explicitly write `NONE — zero structural defects remain` ONLY if the input blueprint truly has ZERO remaining issues).',
+          '2. Then emit the **COMPLETE, SELF-CONTAINED, STRICTLY UPGRADED** full Architecture & Subsystem Blueprint wrapped strictly between:',
+          '   <<<UPDATED_ARCHITECTURE_START>>>',
+          '   ... (COMPLETE updated document: ALL sections, FULL updated directory tree, ALL contracts/invariants/verification gates, and ALL updated `<<<SUBSYSTEM: S* | ...>>> ... <<<END_SUBSYSTEM>>>` blocks — NEVER abbreviate, NEVER omit unchanged sections, NEVER write "...same as before..." or "...unchanged..."!) ...',
+          '   <<<UPDATED_ARCHITECTURE_END>>>',
+          '3. End with an explicit final verdict line:',
+          '   - Output `ARCHITECTURE_CONVERGED: NO` if you found and applied ANY splits, new abstractions, or gap fills in this audit (because newly split components and newly extracted abstractions must still be verified free of secondary gaps or imbalances).',
+          '   - Output `ARCHITECTURE_CONVERGED: YES` ONLY if your audit of the input blueprint found ZERO coarse/god files, ZERO overloaded components, ZERO missing abstractions, and ZERO missing requirements.',
+        ].join('\n');
+
+        let auditRound = state.stage1aAuditRound ?? 0;
+        let lastPassChangedBlueprint = true;
+        while (auditRound < maxAuditRounds && !state.stage1aConverged) {
+          auditRound++;
+          await absorbPendingSteering();
+          const rLabel = String(auditRound).padStart(2, '0');
+          const beforeSubs = parseSubsystems(stage1ArchText);
+          const beforeComps = beforeSubs.reduce((s, b) => s + b.componentCount, 0);
+
           await writeLiveStatusDashboard(
             rootDir,
             state,
-            `Stage 1 DONE (${state.milestones.length} single-component milestones) -> Starting Stage 2`,
+            `Stage 1A: Rolling Architecture Audit #${auditRound} (${beforeSubs.length} subsystems, ~${beforeComps} components — checking god-files, abstractions & gaps)`,
             latestIrStats,
           );
-        } catch (err) {
-          if (err instanceof ImmediateSteerInterrupt) {
-            steer.consumeImmediate();
-            state.steeringLog.push(err.steerMessage);
+          steer.emit(
+            'stage',
+            `[AutoPipeline:stage1a-audit-r${rLabel}] Rolling architecture audit (current: ${beforeSubs.length} subsystems, ~${beforeComps} components, ${stage1ArchText.split(/\r?\n/).length}L)...`,
+          );
+
+          const deeperProbeNote = !lastPassChangedBlueprint
+            ? '\n\n## ADDITIONAL ADVERSARIAL AUDIT DIRECTIVE\nA superficial check left the blueprint unchanged. Audit EVERY subsystem and EVERY single file one by one with extreme skepticism: check whether ANY file still merges 2+ independent algorithms/data structures/codecs/operators/services, whether ANY shared abstraction/interface layer is missing, or whether ANY subtle requirement, boundary case, concurrency hazard, or failure-recovery path is missing or hand-waved.'
+            : '';
+
+          try {
+            const auditRes = await cleanRoomStreamCall({
+              stageName: `stage1a-audit-r${rLabel}`,
+              model,
+              thinkingLevel: 'HIGH',
+              systemPrompt: stage1aAuditSystem,
+              userPrompt: [
+                `## LOCAL ENVIRONMENT & TOOLCHAIN FACTS\n${envFacts}`,
+                `## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
+                `## CANDIDATE ARCHITECTURE & FINE-GRAINED SUBSYSTEM BLUEPRINT TO AUDIT\n${stage1ArchText}${deeperProbeNote}`,
+              ].join('\n\n'),
+              outDir: state.outDir,
+              traceFile: state.traceFile,
+              steer,
+              maxContinuations: 5,
+              readablePath: path.join(readableDir, `00-stage1a-r${rLabel}-audit.md`),
+            });
+
+            const updMatch = auditRes.text.match(
+              /<<<UPDATED_ARCHITECTURE_START>>>\r?\n([\s\S]*?)\r?\n<<<UPDATED_ARCHITECTURE_END>>>/,
+            );
+            const convergedMatch = auditRes.text.match(
+              /ARCHITECTURE_CONVERGED:\s*(YES|NO)/i,
+            );
+            const claimedConverged =
+              convergedMatch?.[1]?.toUpperCase() === 'YES';
+
+            let acceptedUpdate = false;
+            if (updMatch && updMatch[1].trim().length > 0) {
+              const candidateArch = updMatch[1].trim();
+              const candSubs = parseSubsystems(candidateArch);
+              const candComps = candSubs.reduce((s, b) => s + b.componentCount, 0);
+              const hasLazyOmission =
+                /\b(unchanged from previous|same as above|omitted for brevity|rest remains unchanged)\b/i.test(
+                  candidateArch,
+                );
+              // Monotonic anti-regression guard: never accept an audit rewrite that drops subsystems or truncates the spec!
+              if (
+                !hasLazyOmission &&
+                candSubs.length >= Math.max(1, beforeSubs.length - 1) &&
+                candComps >= beforeComps &&
+                candidateArch.length >= Math.floor(stage1ArchText.length * 0.85)
+              ) {
+                const actuallyGrew =
+                  candComps > beforeComps ||
+                  candSubs.length > beforeSubs.length ||
+                  candidateArch.length > stage1ArchText.length + 500;
+                stage1ArchText = candidateArch;
+                await fs.writeFile(stage1aPath, stage1ArchText, 'utf8');
+                await fs.writeFile(
+                  path.join(readableDir, '00-stage1a-architecture.md'),
+                  stage1ArchText,
+                  'utf8',
+                );
+                acceptedUpdate = true;
+                lastPassChangedBlueprint = actuallyGrew;
+                steer.emit(
+                  'stage',
+                  `[AutoPipeline:stage1a-audit-r${rLabel}] Upgraded blueprint accepted: ${beforeSubs.length} -> ${candSubs.length} subsystems, ~${beforeComps} -> ~${candComps} components (${stage1ArchText.split(/\r?\n/).length}L) | claimedConverged=${claimedConverged}`,
+                );
+              } else {
+                lastPassChangedBlueprint = false;
+                steer.emit(
+                  'info',
+                  `[AutoPipeline:stage1a-audit-r${rLabel}] Guard rejected regressive/truncated rewrite (subs=${candSubs.length}/${beforeSubs.length}, comps=${candComps}/${beforeComps}, lazy=${hasLazyOmission}); keeping stronger previous blueprint.`,
+                );
+              }
+            } else {
+              lastPassChangedBlueprint = false;
+            }
+
+            state.stage1aAuditRound = auditRound;
+            if (claimedConverged && auditRound >= minAuditRounds) {
+              state.stage1aConverged = true;
+              steer.emit(
+                'stage',
+                `[AutoPipeline:stage1a] Architecture CONVERGED cleanly after ${auditRound} rolling audit pass(es)!`,
+              );
+            } else if (claimedConverged && auditRound < minAuditRounds) {
+              steer.emit(
+                'info',
+                `[AutoPipeline:stage1a-audit-r${rLabel}] Early convergence claim ignored (minAuditRounds=${minAuditRounds}); rolling another verification pass...`,
+              );
+            } else if (!acceptedUpdate && !updMatch) {
+              // If audit did not emit updated block and didn't claim NO with fixes, still count the round cleanly
+              steer.emit(
+                'info',
+                `[AutoPipeline:stage1a-audit-r${rLabel}] No <<<UPDATED_ARCHITECTURE_START>>> block returned; continuing with current blueprint.`,
+              );
+            }
             await savePipelineState(rootDir, state);
-            steer.emit('steer', '[AutoPipeline:stage1] Re-running Stage-1 Spec with your immediate correction...');
-            continue;
+          } catch (err) {
+            if (err instanceof ImmediateSteerInterrupt) {
+              steer.consumeImmediate();
+              state.steeringLog.push(err.steerMessage);
+              await savePipelineState(rootDir, state);
+              auditRound--;
+              steer.emit(
+                'steer',
+                `[AutoPipeline:stage1a-audit] Applying immediate steering and re-running audit pass...`,
+              );
+              continue;
+            }
+            throw err;
           }
-          throw err;
         }
+        state.stage1aConverged = true;
+        await savePipelineState(rootDir, state);
+      } else {
+        await fs.writeFile(
+          path.join(readableDir, '00-stage1a-architecture.md'),
+          stage1ArchText,
+          'utf8',
+        );
       }
+
+      subsystems = parseSubsystems(stage1ArchText);
+      const directMilestones = parseMilestones(stage1ArchText);
+      const totalEstimatedComponents = subsystems.reduce((s, b) => s + b.componentCount, 0);
+
+      if (
+        subsystems.length > 0 &&
+        directMilestones.length < Math.max(1, Math.floor(totalEstimatedComponents * 0.8))
+      ) {
+        // ── STAGE 1B: Batched Subsystem-Group Expansion into Exhaustive 1-to-1 Single-Responsibility Milestones ──
+        const batches = groupSubsystemsIntoBatches(subsystems, 22, 30);
+        steer.emit(
+          'stage',
+          `[AutoPipeline:stage1b] Fine-grained topology locked: ${subsystems.length} subsystems, ~${totalEstimatedComponents} single-responsibility components -> expanding in ${batches.length} KV-cached batch(es)...`,
+        );
+
+        const stage1bSystem = [
+          'You are Stage-1B Clean-Room Fine-Grained Component Milestone Architect.',
+          'You are given the locked Stage-1A Global Architecture, Complete Fine-Grained File Topology, Contracts, and Invariants.',
+          'Your task is to expand EVERY SINGLE component (`C1..Ck`) in the assigned bottom-up subsystem batch into its OWN dedicated, exhaustive `<<<MILESTONE: M<n> | Short Title>>> ... <<<END_MILESTONE>>>` execution contract.',
+          '**NON-NEGOTIABLE RULES**:',
+          '1. **STRICT 1-TO-1 COVERAGE (ZERO MERGING / ZERO SKIPPING)**: Emit ONE dedicated `<<<MILESTONE>>>` block for EVERY SINGLE `C*` component listed in the assigned subsystem(s). NEVER merge two `C*` components back into a single milestone and NEVER skip any component!',
+          '2. **STRICTLY AT MOST 1–2 PRIMARY SOURCE FILES PER MILESTONE**: Each milestone implements ONLY that single-responsibility component (e.g., 1 interface + 1 implementation, or 1 standalone module, plus at most 1 build-registration edit when wiring into its subsystem build file).',
+          '3. **EXACT BACKTICK DISCIPLINE**: Inside each milestone block, wrap ONLY this milestone\'s own target source files and already-built lower-layer files in backticks (do NOT wrap future unbuilt filenames in backticks).',
+          '4. **EXHAUSTIVE PRODUCTION SPEC PER COMPONENT**: Every milestone block MUST contain:',
+          '   - Exact permanent files to create/register for this single-responsibility component.',
+          '   - Exact public interfaces, internal data/state contracts, and behavioral invariants.',
+          '   - **Production Capability Inventory (`C1..Cm`)**: enumerate EVERY real operational mechanism, lifecycle/reclamation/eviction policy, concurrency/isolation behavior, hot/cold path separation, diagnostic hook, and failure/recovery mode that distinguishes a battle-tested production component from a shallow textbook demo.',
+          '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every domain-relevant boundary condition, malformed input, overflow/limit, resource exhaustion, partial failure, concurrency/state hazard, and degenerate case.',
+          '   - Exact real module/target build verification command (using the probed local toolchain environment).',
+          '5. Wrap EVERY milestone strictly as:\n   <<<MILESTONE: M<n> | Short Title>>>\n   ...\n   <<<END_MILESTONE>>>',
+        ].join('\n');
+
+        // Immutable shared prefix across ALL Stage-1B batches -> maximizes implicit KV Prefix Cache hits!
+        const sharedStage1bPrefix = [
+          `## LOCAL ENVIRONMENT & TOOLCHAIN FACTS\n${envFacts}`,
+          `## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
+          `## STAGE-1A GLOBAL ARCHITECTURE, CONTRACTS, INVARIANTS & FINE-GRAINED FILE TOPOLOGY (IMMUTABLE)\n${stage1ArchText}`,
+        ].join('\n\n');
+
+        const batchTexts: string[] = [];
+        const allExpandedMilestones: Milestone[] = [];
+        let nextMilestoneIdx = 1;
+        const completedBatchSet = new Set(state.stage1bCompletedBatches ?? []);
+
+        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+          const batch = batches[bIdx];
+          const batchLabel = String(bIdx + 1).padStart(2, '0');
+          const batchStageName = `stage1b-milestones-b${batchLabel}`;
+          const batchPath = path.join(state.outDir, `${batchStageName}.md`);
+          const batchReadable = path.join(readableDir, `00-${batchStageName}.md`);
+          const batchCompCount = batch.reduce((s, b) => s + b.componentCount, 0);
+
+          await writeLiveStatusDashboard(
+            rootDir,
+            state,
+            `Stage 1B: Expanding Fine-Grained Milestones Batch ${bIdx + 1}/${batches.length} (${batch.map((s) => s.id).join(', ')}, ~${batchCompCount} components)`,
+            latestIrStats,
+          );
+
+          let batchText = '';
+          if (completedBatchSet.has(bIdx) && fsSync.existsSync(batchPath)) {
+            batchText = await fs.readFile(batchPath, 'utf8');
+            steer.emit('info', `[AutoPipeline:${batchStageName}] Restored from checkpoint.`);
+          } else {
+            let batchDone = false;
+            while (!batchDone) {
+              await absorbPendingSteering();
+              const batchTask = [
+                `# ACTIVE STAGE-1B EXPANSION BATCH (${bIdx + 1}/${batches.length})`,
+                `Expand ALL components in the following ${batch.length} bottom-up subsystem(s) (~${batchCompCount} components total) into exhaustive 1-to-1 \`<<<MILESTONE: M<n> | Short Title>>> ... <<<END_MILESTONE>>>\` blocks, numbering sequentially starting at **M${nextMilestoneIdx}**:`,
+                '',
+                ...batch.map(
+                  (sub) =>
+                    `<<<SUBSYSTEM: ${sub.id} | ${sub.title}>>>\n${sub.body}\n<<<END_SUBSYSTEM>>>`,
+                ),
+                '',
+                `Output ONLY the complete \`<<<MILESTONE: ...>>> ... <<<END_MILESTONE>>>\` blocks for every component above (strict 1-to-1 coverage, ZERO merging, ZERO omissions).`,
+              ].join('\n');
+
+              try {
+                const s1b = await cleanRoomStreamCall({
+                  stageName: batchStageName,
+                  model,
+                  thinkingLevel: 'HIGH',
+                  systemPrompt: stage1bSystem,
+                  userPrompt: `${sharedStage1bPrefix}\n\n${batchTask}`,
+                  outDir: state.outDir,
+                  traceFile: state.traceFile,
+                  steer,
+                  maxContinuations: 4,
+                  readablePath: batchReadable,
+                });
+                batchText = s1b.text;
+                const parsedBatch = parseMilestones(batchText);
+                if (parsedBatch.length === 0) {
+                  throw new Error(
+                    `Stage-1B batch ${bIdx + 1}/${batches.length} produced 0 valid <<<MILESTONE>>> blocks.`,
+                  );
+                }
+                completedBatchSet.add(bIdx);
+                state.stage1bCompletedBatches = [...completedBatchSet].sort((a, b) => a - b);
+                await savePipelineState(rootDir, state);
+                batchDone = true;
+              } catch (err) {
+                if (err instanceof ImmediateSteerInterrupt) {
+                  steer.consumeImmediate();
+                  state.steeringLog.push(err.steerMessage);
+                  await savePipelineState(rootDir, state);
+                  steer.emit(
+                    'steer',
+                    `[AutoPipeline:${batchStageName}] Re-running batch with your immediate correction...`,
+                  );
+                  continue;
+                }
+                throw err;
+              }
+            }
+          }
+
+          batchTexts.push(
+            `## Stage-1B Batch ${bIdx + 1}/${batches.length} (${batch.map((s) => `${s.id}: ${s.title}`).join(' + ')})\n\n${batchText}`,
+          );
+          const parsedBatch = parseMilestones(batchText);
+          for (const pm of parsedBatch) {
+            allExpandedMilestones.push({
+              id: `M${nextMilestoneIdx++}`,
+              title: pm.title,
+              body: pm.body,
+            });
+          }
+        }
+
+        state.milestones = allExpandedMilestones;
+        stage1Text = [
+          stage1ArchText,
+          '',
+          '---',
+          '',
+          `# Expanded Strict Bottom-Up Single-Responsibility Milestones (M1..M${allExpandedMilestones.length})`,
+          '',
+          ...batchTexts,
+        ].join('\n');
+      } else {
+        // Small / single-subsystem task: milestones were already emitted directly in Stage 1A
+        state.milestones =
+          directMilestones.length > 0
+            ? directMilestones.map((m, i) => ({
+                id: `M${i + 1}`,
+                title: m.title,
+                body: m.body,
+              }))
+            : [
+                {
+                  id: 'M1',
+                  title: 'Complete Production Implementation',
+                  body: 'Implement 100% of the production codebase specified in Stage-1 Formal Specification and verify clean compilation.',
+                },
+              ];
+        stage1Text = stage1ArchText;
+      }
+
+      await fs.writeFile(stage1Path, stage1Text, 'utf8');
+      await fs.writeFile(
+        path.join(readableDir, '00-stage1-formal-spec.md'),
+        stage1Text,
+        'utf8',
+      );
+      state.stage1Done = true;
+      await savePipelineState(rootDir, state);
+      await writeLiveStatusDashboard(
+        rootDir,
+        state,
+        `Stage 1 DONE (${state.milestones.length} fine-grained single-responsibility milestones) -> Starting Stage 2`,
+        latestIrStats,
+      );
     }
+
+    const stage1CompactSpec = buildCompactStage1Summary(
+      stage1ArchText,
+      stage1Text,
+      state.milestones,
+    );
 
     steer.emit(
       'stage',
@@ -1324,9 +1853,9 @@ export async function runAutonomousPipeline(
       `## MANDATORY AUTHOR EXECUTION RULES`,
       `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets from the bottom up. NEVER write a throwaway demo entry point or temporary simplified build file just to iterate later—each layer builds its own real permanent target cleanly and NEVER rewrites finished lower layers!`,
       `2. **COMPRESSED LOGIC FOR ANALYSIS, RAW SOURCE ONLY ON BACKTRACK**: Analyze existing architecture globally from the High-Density Compressed Logic Representation in context; only load verbatim L2 raw source (via \`read_context_bundle\` / \`batch_ops.reads\` / \`kv_memory\`) for specific files you are directly editing or coupling against.`,
-      `3. **PACED HIGH-DEPTH STREAMING WRITES (1–2 PRIMARY FILES/TURN, ZERO SHORT CALLS)**: NEVER cram too many files into one generation turn and NEVER pack large files into \`batch_ops({ writes: [...] })\` JSON (it stalls SSE server buffering!). Stream **AT MOST 1–2 primary files per turn** directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (flushed LIVE to disk during streaming; if more files remain in this milestone, continue seamlessly on the warm KV-cached session), then run the consolidated module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
+      `3. **PACED HIGH-DEPTH STREAMING WRITES (1–2 PRIMARY FILES/TURN) + SURGICAL FIXES**: NEVER cram too many files into one generation turn and NEVER pack large files into \`batch_ops({ writes: [...] })\` JSON (it stalls SSE server buffering!). Stream **AT MOST 1–2 primary files per turn** when creating new files or doing full rewrites via exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (flushed LIVE to disk during streaming). When fixing localized compile/build errors on an already-written file, use the \`replace\` tool for surgical edits instead of re-streaming the entire file from scratch! Then run the consolidated module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
       `4. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
-      `5. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification and ZERO low-density boilerplate padding.`,
+      `5. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification. Eliminate repetitive low-density boilerplate (e.g., duplicated long switch/if-else lookup ladders or copy-pasted wrappers) using compact data-driven tables, declarative mappings, or macro/template tables.`,
       `6. **REAL BUILD GATE**: Build/verify this layer's real target(s) with the local toolchain and resolve all errors before finishing this milestone.`,
     ].join('\n');
 
@@ -1381,7 +1910,7 @@ export async function runAutonomousPipeline(
           return [
             `<preloaded_context>`,
             `## ENVIRONMENT FACTS\n${envFacts}`,
-            `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
+            `## STAGE-1 GLOBAL ARCHITECTURE, FINE-GRAINED TOPOLOGY, CONTRACTS & INVARIANTS (IMMUTABLE)\n${stage1ArchText}`,
             curSnap.fileCount > 0
               ? `## CURRENT CODEBASE L1 HIGH-DENSITY COMPRESSED REPRESENTATION (${curSnap.fileCount} files, ${curSnap.totalLines} raw LOC — analyze globally here; backtrack to L2 raw source ONLY for files you directly edit/couple against)\n${curSnap.text}`
               : `## CURRENT CODEBASE\n(Empty greenfield workspace)`,
@@ -1681,13 +2210,14 @@ export async function runAutonomousPipeline(
             systemPrompt: stage3System,
             userPrompt: [
               `## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
-              `## STAGE-1 FORMAL SPECIFICATION\n${stage1Text}`,
+              `## STAGE-1 FORMAL SPECIFICATION\n${stage1CompactSpec}`,
               `## BEFORE COMPRESSED LOGIC IR\n${beforeText}`,
               `## AFTER COMPRESSED LOGIC IR\n${afterSnap.text}`,
             ].join('\n\n'),
             outDir: state.outDir,
             traceFile: state.traceFile,
             steer,
+            readablePath: path.join(readableDir, `90-stage3-cleanroom-review-r${round}.md`),
           });
           reviewText = r.text;
         } catch (err) {
@@ -1714,7 +2244,7 @@ export async function runAutonomousPipeline(
         const fixPrompt = [
           `<preloaded_context>`,
           `## ENVIRONMENT FACTS\n${envFacts}`,
-          `## STAGE-1 FORMAL SPECIFICATION\n${stage1Text}`,
+          `## STAGE-1 FORMAL SPECIFICATION\n${stage1CompactSpec}`,
           `## CURRENT CODEBASE COMPRESSED LOGIC IR\n${afterSnap.text}`,
           `</preloaded_context>`,
           ``,
@@ -1776,12 +2306,13 @@ export async function runAutonomousPipeline(
             userPrompt: [
               `## PROBED LOCAL ENVIRONMENT & BUILT OUTPUTS\n${updatedEnvFacts}`,
               `## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
-              `## STAGE-1 FORMAL SPECIFICATION\n${stage1Text}`,
+              `## STAGE-1 FORMAL SPECIFICATION\n${stage1CompactSpec}`,
               `## AFTER COMPRESSED LOGIC IR\n${afterSnap.text}`,
             ].join('\n\n'),
             outDir: state.outDir,
             traceFile: state.traceFile,
             steer,
+            readablePath: path.join(readableDir, '95-stage4-formal-verify-ir.md'),
           });
           stage4Text = s4.text;
           state.stage4Done = true;
@@ -1838,6 +2369,7 @@ export async function runAutonomousPipeline(
         traceFile: state.traceFile,
         steer,
         maxContinuations: 4,
+        readablePath: path.join(readableDir, '98-stage5-formal-verify-codegen.md'),
       });
       const mat = materializeVerifyFiles(s5.text, verifyDir);
       steer.emit(
@@ -1905,7 +2437,7 @@ export async function runAutonomousPipeline(
         [
           `<preloaded_context>`,
           `## ENVIRONMENT FACTS\n${updatedEnvFacts}`,
-          `## STAGE-1 FORMAL SPECIFICATION\n${stage1Text}`,
+          `## STAGE-1 FORMAL SPECIFICATION\n${stage1CompactSpec}`,
           `</preloaded_context>`,
           `# INDEPENDENT FORMAL VERIFICATION FAILURE (ROUND ${vRound})`,
           verifyOutput.slice(-12000),

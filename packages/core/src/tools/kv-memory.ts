@@ -72,20 +72,24 @@ class KvMemoryToolInvocation extends BaseToolInvocation<
         keyword: this.params.keyword,
         limit: this.params.limit ?? 200,
       });
+      // Deduplicate: hide superseded alias target keys when their `@latest` alias is already shown
+      const aliasedTargets = new Set(
+        entries.map((e) => e.aliasOf).filter((x): x is string => Boolean(x)),
+      );
+      const compactEntries = entries.filter((e) => !aliasedTargets.has(e.key));
       const lines = [
-        `=== KV_MEMORY INDEX (${entries.length} entries) ===`,
-        ...entries.map((e) => {
-          const syms =
-            e.symbols.length > 0 ? ` syms=[${e.symbols.slice(0, 6).join(',')}]` : '';
-          const alias = e.aliasOf ? ` -> ${e.aliasOf}` : '';
-          const sum = e.summary ? ` | ${e.summary.slice(0, 90)}` : '';
-          return `- ${e.key}${alias} (${e.kind}, t${e.turn}, ${e.lines}L, ${e.bytes}B${syms})${sum}`;
+        `KV_INDEX(${compactEntries.length}): key|kind|t|L|KB|syms|note`,
+        ...compactEntries.map((e) => {
+          const kb = (e.bytes / 1024).toFixed(1);
+          const syms = e.symbols.slice(0, 6).join(',');
+          const sum = (e.summary || '').replace(/\s+/g, ' ').slice(0, 72);
+          return `${e.key}|${e.kind}|t${e.turn}|${e.lines}L|${kb}K|${syms}|${sum}`;
         }),
       ];
       const out = lines.join('\n');
       return {
         llmContent: out,
-        returnDisplay: `KV index: ${entries.length} entries`,
+        returnDisplay: `KV index: ${compactEntries.length} entries`,
       };
     }
 

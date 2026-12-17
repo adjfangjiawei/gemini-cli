@@ -93,6 +93,19 @@ export function normalizeRelKeyPath(p: string): string {
   return p.trim().replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
+const SYMBOL_STOPWORDS = new Set([
+  'if', 'else', 'for', 'while', 'switch', 'case', 'catch', 'return', 'sizeof',
+  'alignof', 'decltype', 'static_assert', 'requires', 'class', 'struct', 'enum',
+  'union', 'namespace', 'template', 'typename', 'const', 'constexpr', 'virtual',
+  'override', 'final', 'noexcept', 'public', 'private', 'protected', 'typedef',
+  'using', 'new', 'delete', 'throw', 'try', 'do', 'break', 'continue', 'goto',
+  'set', 'unset', 'option', 'endif', 'foreach', 'endforeach', 'endfunction',
+  'endmacro', 'project', 'cmake_minimum_required', 'add_compile_options',
+  'add_link_options', 'find_package', 'add_library', 'add_executable',
+  'target_include_directories', 'target_link_libraries', 'target_compile_definitions',
+  'add_subdirectory', 'file', 'message', 'include',
+]);
+
 export function extractTopSymbols(text: string, maxSymbols = 10): string[] {
   const syms: string[] = [];
   const seen = new Set<string>();
@@ -101,15 +114,21 @@ export function extractTopSymbols(text: string, maxSymbols = 10): string[] {
     if (!t) continue;
     const m =
       t.match(
-        /^(?:fn|func|def|class|struct|enum|interface|type|export\s+(?:function|class|const))\s+([A-Za-z_][\w:.*<>-]*)/,
+        /^(?:fn|func|def|class|struct|enum(?:\s+class)?|interface|type|export\s+(?:function|class|const))\s+(?:\[\[[^\]]+\]\]\s+)*([A-Za-z_][\w:.*<>-]*)/,
       ) ||
       t.match(
         /^(?:static\s+|inline\s+|extern\s+|local\s+)?(?:function\s+)?([A-Za-z_][\w:.]*)\s*\([^)]{0,80}\)\s*(?:\{|=>|:|$)/,
       ) ||
       t.match(/^#\s*define\s+([A-Z_][A-Z0-9_]{2,})/);
-    if (m && m[1] && !seen.has(m[1])) {
-      seen.add(m[1]);
-      syms.push(m[1]);
+    const sym = m?.[1];
+    if (
+      sym &&
+      sym.length >= 2 &&
+      !SYMBOL_STOPWORDS.has(sym.toLowerCase()) &&
+      !seen.has(sym)
+    ) {
+      seen.add(sym);
+      syms.push(sym);
       if (syms.length >= maxSymbols) break;
     }
   }
@@ -514,13 +533,16 @@ export function syncHistoryToKvStore(
           .map((p) => p.text || '')
           .join('\n')
           .trim();
-        if (modelText.length >= 80) {
+        const nonWriteText = modelText.includes('<<<WRITE_FILE:')
+          ? modelText.replace(STREAMED_WRITE_BLOCK_RE, '').trim()
+          : modelText;
+        if (nonWriteText.length >= 160) {
           const key = `plan:t${i}`;
           if (!index.entries[key]) {
-            kvPutInIndex(absRoot, index, key, modelText, {
+            kvPutInIndex(absRoot, index, key, nonWriteText, {
               kind: 'plan',
               turn: i,
-              summary: modelText.slice(0, 140).replace(/\s+/g, ' '),
+              summary: nonWriteText.slice(0, 120).replace(/\s+/g, ' '),
               tags: ['model-plan'],
               alsoLatestAlias: 'plan:latest',
             });

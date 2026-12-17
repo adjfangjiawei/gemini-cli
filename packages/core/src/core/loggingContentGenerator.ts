@@ -823,8 +823,36 @@ export class LoggingContentGenerator implements ContentGenerator {
     let streamThoughtChars = 0;
     let streamTextChars = 0;
     let streamFnCalls = 0;
+    const idleTimeoutMsRaw = Number(
+      process.env['GEMINI_BODY_IDLE_TIMEOUT_MS'] ?? '240000',
+    );
+    const chunkIdleTimeoutMs =
+      Number.isFinite(idleTimeoutMsRaw) && idleTimeoutMsRaw > 0
+        ? idleTimeoutMsRaw
+        : 240_000;
+    const iterator = stream[Symbol.asyncIterator]();
     try {
-      for await (const response of stream) {
+      while (true) {
+        let idleTimer: NodeJS.Timeout | undefined;
+        const nextResult = await Promise.race([
+          iterator.next(),
+          new Promise<never>((_, reject) => {
+            idleTimer = setTimeout(() => {
+              const idleErr = Object.assign(
+                new Error(
+                  `STREAM_IDLE_TIMEOUT: No SSE chunk received for ${Math.round(chunkIdleTimeoutMs / 1000)}s (half-open dead socket)`,
+                ),
+                { code: 'ETIMEDOUT' },
+              );
+              void iterator.return?.(undefined).catch(() => {});
+              reject(idleErr);
+            }, chunkIdleTimeoutMs);
+          }),
+        ]).finally(() => {
+          if (idleTimer) clearTimeout(idleTimer);
+        });
+        if (nextResult.done) break;
+        const response = nextResult.value;
         responses.push(response);
         if (response.usageMetadata) {
           if (!lastUsageMetadata) {

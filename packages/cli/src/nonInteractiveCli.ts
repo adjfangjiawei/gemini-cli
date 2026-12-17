@@ -405,6 +405,7 @@ export async function runNonInteractive(
         );
 
         let responseText = '';
+        let turnReadableText = '';
         const inExecutionPhase =
           currentDeepThinkPhase === 0 ||
           currentDeepThinkPhase > totalDeepThinkPhases;
@@ -431,6 +432,9 @@ export async function runNonInteractive(
             const isRaw =
               config.getRawOutput() || config.getAcceptRawOutputRisk();
             const output = isRaw ? event.value : stripAnsi(event.value);
+            if (output) {
+              turnReadableText += output;
+            }
             if (streamFormatter) {
               streamFormatter.emitEvent({
                 type: JsonStreamEventType.MESSAGE,
@@ -606,6 +610,43 @@ export async function runNonInteractive(
           process.stderr.write(
             `[StreamingFileMaterializer] Turn total: ${streamMat.written.length} file(s) (${totalLoc} LOC)${streamMat.rejected.length > 0 ? `, rejected=${streamMat.rejected.length}` : ''}${streamMat.hasUnclosedBlock ? `, UNCLOSED=${streamMat.unclosedPath}` : ''}\n`,
           );
+        }
+
+        const readableDir = process.env['GEMINI_READABLE_TRACE_DIR'];
+        if (readableDir) {
+          try {
+            const passId = (
+              process.env['GEMINI_ACTIVE_PASS_ID'] || 'session'
+            ).replace(/[^A-Za-z0-9_.-]/g, '_');
+            const phaseTag =
+              currentDeepThinkPhase === 1
+                ? 'phase1-per-file-plan'
+                : currentDeepThinkPhase > 1 &&
+                    currentDeepThinkPhase <= totalDeepThinkPhases
+                  ? `phase${currentDeepThinkPhase}-anti-demo-critique`
+                  : 'execution';
+            const outName = `${passId}-turn${String(turnCount).padStart(2, '0')}-${phaseTag}.md`;
+            const outPath = path.join(readableDir, outName);
+            const header = [
+              `# Readable Trace: ${passId} | Turn ${turnCount} | ${phaseTag}`,
+              `- Timestamp: ${new Date().toISOString()}`,
+              `- Tool calls: ${toolCallRequests.length > 0 ? toolCallRequests.map((t) => t.name).join(', ') : 'none'}`,
+              `- Files flushed: ${streamMat.written.length > 0 ? streamMat.written.map((f) => `${f.relPath}(${f.lines}L)`).join(', ') : 'none'}`,
+              invalidStreamError ? `- Stream note: ${invalidStreamError}` : '',
+              '',
+              '---',
+              '',
+            ]
+              .filter(Boolean)
+              .join('\n');
+            await fs.mkdir(readableDir, { recursive: true });
+            await fs.writeFile(outPath, header + turnReadableText, 'utf8');
+            process.stderr.write(
+              `[ReadableTrace] Saved readable/${outName} (${turnReadableText.length} chars)\n`,
+            );
+          } catch {
+            // non-fatal observability write
+          }
         }
 
         // Automatic mid-stream 502 / transient drop recovery: preserve all LIVE-flushed

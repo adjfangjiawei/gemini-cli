@@ -653,6 +653,221 @@ async function syncDenseLogicCache(opts: {
   return { totalFiles: files.length, compiledNow, cacheHits };
 }
 
+interface CompressedIrStats {
+  totalFiles: number;
+  totalLines: number;
+  totalRawBytes: number;
+  totalIrBytes: number;
+  llmDenseCount: number;
+  deterministicCount: number;
+}
+
+/**
+ * Materialize a 100% transparent, human-inspectable mirror of the workspace's
+ * compressed logic representation under:
+ *   - `<root>/.gemini/compressed-ir/<relPath>.ir.md` (per-file mirror)
+ *   - `<root>/.gemini/compressed-ir/ALL_COMPRESSED_REPO.md` (all-in-one view)
+ *   - `<outDir>/LIVE_COMPRESSED_REPO.md` (run-scoped snapshot)
+ */
+async function materializeCompressedIrMirror(
+  rootDir: string,
+  outDir: string,
+): Promise<CompressedIrStats> {
+  const files = await listWorkspaceSourceFiles(rootDir);
+  const cacheDir = path.join(rootDir, '.gemini', 'dense-nl-cache');
+  const mirrorRoot = path.join(rootDir, '.gemini', 'compressed-ir');
+  await fs.mkdir(mirrorRoot, { recursive: true });
+
+  const tableRows: string[] = [];
+  const allBlocks: string[] = [];
+  let totalLines = 0;
+  let totalRawBytes = 0;
+  let totalIrBytes = 0;
+  let llmDenseCount = 0;
+  let deterministicCount = 0;
+
+  for (const rel of files) {
+    const abs = path.join(rootDir, rel);
+    let raw: string;
+    try {
+      raw = await fs.readFile(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    if (raw.includes('\0') || raw.length === 0) continue;
+    const lines = raw.split(/\r?\n/).length;
+    const rawBytes = Buffer.byteLength(raw, 'utf8');
+    const sha = sha256(raw);
+    const cachedPath = path.join(cacheDir, `${sha}.md`);
+
+    let mode: 'LLM-DENSE-IR' | 'DETERMINISTIC-IR';
+    let irBody: string;
+    if (fsSync.existsSync(cachedPath)) {
+      mode = 'LLM-DENSE-IR';
+      irBody = (await fs.readFile(cachedPath, 'utf8')).trim();
+      llmDenseCount++;
+    } else {
+      mode = 'DETERMINISTIC-IR';
+      irBody = deterministicCompressFile(rel, raw);
+      deterministicCount++;
+    }
+
+    const irBytes = Buffer.byteLength(irBody, 'utf8');
+    const ratio = irBytes > 0 ? (rawBytes / irBytes).toFixed(2) : '1.00';
+    totalLines += lines;
+    totalRawBytes += rawBytes;
+    totalIrBytes += irBytes;
+
+    const perFileDoc = [
+      `<!-- source: ${rel} | lines: ${lines} | raw: ${(rawBytes / 1024).toFixed(2)} KB | ir: ${(irBytes / 1024).toFixed(2)} KB | ratio: ${ratio}x | mode: ${mode} | sha256: ${sha.slice(0, 12)} -->`,
+      irBody,
+      '',
+    ].join('\n');
+
+    const dest = path.join(mirrorRoot, `${rel}.ir.md`);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await fs.writeFile(dest, perFileDoc, 'utf8');
+
+    tableRows.push(
+      `| \`${rel}\` | ${lines} | ${(rawBytes / 1024).toFixed(1)} KB | ${(irBytes / 1024).toFixed(1)} KB | **${ratio}x** | ${mode} |`,
+    );
+    allBlocks.push(`## \`${rel}\` (${lines}L, ${(rawBytes / 1024).toFixed(1)}KB -> ${(irBytes / 1024).toFixed(1)}KB, ${ratio}x, ${mode})\n\n${irBody}`);
+  }
+
+  const totalRatio =
+    totalIrBytes > 0 ? (totalRawBytes / totalIrBytes).toFixed(2) : '1.00';
+  const summaryDoc = [
+    `# Live Compressed Logic Representation (${files.length} files, ${totalLines} LOC)`,
+    ``,
+    `- **Updated**: ${new Date().toISOString()}`,
+    `- **Compression**: ${(totalRawBytes / 1024).toFixed(1)} KB -> ${(totalIrBytes / 1024).toFixed(1)} KB (**${totalRatio}x**)`,
+    `- **Modes**: LLM-DENSE-IR = ${llmDenseCount}, DETERMINISTIC-IR = ${deterministicCount}`,
+    `- **Per-File Mirror Directory**: \`.gemini/compressed-ir/<relative-source-path>.ir.md\``,
+    ``,
+    `| Source File | Raw LOC | Raw Size | Compressed IR | Ratio | Mode |`,
+    `|---|---:|---:|---:|---:|---|`,
+    ...(tableRows.length > 0 ? tableRows : ['| *(no source files yet)* | 0 | 0 KB | 0 KB | - | - |']),
+    ``,
+    `---`,
+    ``,
+    ...allBlocks,
+    '',
+  ].join('\n');
+
+  await fs.writeFile(path.join(mirrorRoot, 'ALL_COMPRESSED_REPO.md'), summaryDoc, 'utf8');
+  await fs.writeFile(path.join(outDir, 'LIVE_COMPRESSED_REPO.md'), summaryDoc, 'utf8');
+
+  return {
+    totalFiles: files.length,
+    totalLines,
+    totalRawBytes,
+    totalIrBytes,
+    llmDenseCount,
+    deterministicCount,
+  };
+}
+
+/**
+ * Write a real-time, human-readable transparency dashboard at `<root>/.gemini/LIVE_STATUS.md`
+ * so the user can inspect exact stage, milestone progress, readable plans/critiques,
+ * live compressed IR stats, and every API call's token/cache telemetry at any moment.
+ */
+async function writeLiveStatusDashboard(
+  rootDir: string,
+  state: PipelineCheckpointState,
+  activeStep: string,
+  irStats?: CompressedIrStats,
+): Promise<void> {
+  const traceRows: string[] = [];
+  if (fsSync.existsSync(state.traceFile)) {
+    try {
+      const raw = await fs.readFile(state.traceFile, 'utf8');
+      const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      lines.forEach((line, i) => {
+        try {
+          const r = JSON.parse(line) as Record<string, unknown>;
+          const pTok = Number(r['promptTokens'] ?? 0);
+          const cTok = Number(r['cachedTokens'] ?? 0);
+          const oTok = Number(r['candidatesTokens'] ?? 0);
+          const durS = Math.round(Number(r['durationMs'] ?? 0) / 1000);
+          const hitPct = pTok > 0 ? `${Math.round((cTok / pTok) * 100)}%` : '0%';
+          const stage = String(r['stage'] ?? r['role'] ?? 'main');
+          const model = String(r['model'] ?? '');
+          const lvl = String(r['thinkingLevel'] ?? 'HIGH');
+          const fin = String(r['finishReason'] ?? '-');
+          traceRows.push(
+            `| ${i + 1} | \`${stage}\` | ${model} | ${lvl} | ${pTok.toLocaleString()} | ${cTok.toLocaleString()} (${hitPct}) | ${oTok.toLocaleString()} | ${durS}s | ${fin} |`,
+          );
+        } catch {
+          // ignore malformed line
+        }
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  const completedSet = new Set(state.completedMilestones);
+  const msRows =
+    state.milestones.length > 0
+      ? state.milestones.map((m) => {
+          const st = completedSet.has(m.id)
+            ? 'DONE'
+            : activeStep.includes(m.id)
+              ? 'IN_PROGRESS'
+              : 'PENDING';
+          return `| \`${m.id}\` | ${m.title} | **${st}** |`;
+        })
+      : ['| *(Stage-1 formal spec running...)* | - | IN_PROGRESS |'];
+
+  const ratio =
+    irStats && irStats.totalIrBytes > 0
+      ? (irStats.totalRawBytes / irStats.totalIrBytes).toFixed(2)
+      : '1.00';
+
+  const md = [
+    `# Gemini-CLI Autonomous Pipeline — Live Status Dashboard`,
+    ``,
+    `- **Run ID**: \`${state.runId}\``,
+    `- **Pipeline Status**: \`${state.status}\``,
+    `- **Current Active Step**: **${activeStep}**`,
+    `- **Last Updated**: ${new Date().toISOString()}`,
+    `- **Milestones Completed**: ${state.completedMilestones.length} / ${state.milestones.length}`,
+    ``,
+    `## Where To Inspect Everything (100% Transparent Artifacts)`,
+    `- **Live Status Dashboard**: \`.gemini/LIVE_STATUS.md\``,
+    `- **Stage-1 Formal Spec & Milestones**: \`.gemini/pipeline/${state.runId}/stage1-formal-spec.md\``,
+    `- **Readable Per-File Plans / Anti-Demo Critiques / Execution Logs**: \`.gemini/pipeline/${state.runId}/readable/\``,
+    `- **Compressed Logic Representation (All-in-One)**: \`.gemini/compressed-ir/ALL_COMPRESSED_REPO.md\``,
+    `- **Compressed Logic Representation (Per-File Mirror)**: \`.gemini/compressed-ir/<relpath>.ir.md\``,
+    `- **KV Virtual Memory Archive**: \`.gemini/context-kv/index.json\``,
+    `- **Raw API Request/Response Dumps**: \`.gemini/pipeline/${state.runId}/api-dumps/\``,
+    `- **API Trace JSONL**: \`.gemini/pipeline/${state.runId}/pipeline_trace.jsonl\``,
+    ``,
+    `## Live Compressed Representation Summary`,
+    irStats
+      ? `- **Files**: ${irStats.totalFiles} (${irStats.totalLines} raw LOC) | **Size**: ${(irStats.totalRawBytes / 1024).toFixed(1)} KB -> ${(irStats.totalIrBytes / 1024).toFixed(1)} KB (**${ratio}x**) | **LLM-DENSE-IR**: ${irStats.llmDenseCount}, **DETERMINISTIC-IR**: ${irStats.deterministicCount}`
+      : `- *(No source files materialized yet)*`,
+    ``,
+    `## Milestone Progress (${state.completedMilestones.length}/${state.milestones.length})`,
+    `| ID | Component | Status |`,
+    `|---|---|---|`,
+    ...msRows,
+    ``,
+    `## API Calls Telemetry (${traceRows.length} calls)`,
+    `| # | Stage | Model | Thinking | Input | Cached (%) | Output | Dur | Finish |`,
+    `|---:|---|---|---|---:|---:|---:|---:|---|`,
+    ...(traceRows.length > 0 ? traceRows : ['| - | *(Waiting for first call completion...)* | - | - | - | - | - | - | - |']),
+    ``,
+  ].join('\n');
+
+  const dashPath = path.join(rootDir, '.gemini', 'LIVE_STATUS.md');
+  await fs.mkdir(path.dirname(dashPath), { recursive: true });
+  const tmp = `${dashPath}.tmp.${process.pid}`;
+  await fs.writeFile(tmp, md, 'utf8');
+  await fs.rename(tmp, dashPath);
+}
+
 async function buildCompressedWorkspaceSnapshot(
   rootDir: string,
   label: string,
@@ -895,6 +1110,10 @@ export async function runAutonomousPipeline(
 
   process.env['GEMINI_BENCHMARK_TRACE_FILE'] = state.traceFile;
   process.env['GEMINI_DUMP_API_DIR'] = state.dumpDir;
+  const readableDir = path.join(state.outDir, 'readable');
+  await fs.mkdir(readableDir, { recursive: true });
+  process.env['GEMINI_READABLE_TRACE_DIR'] = readableDir;
+  await writeLiveStatusDashboard(rootDir, state, 'Stage 0: Workspace Scan & Compressed IR Sync');
 
   const absorbPendingSteering = async () => {
     const queued = steer.drainQueued();
@@ -947,6 +1166,13 @@ export async function runAutonomousPipeline(
       beforeText = snap.text;
       await fs.writeFile(beforeIrPath, beforeText, 'utf8');
     }
+    let latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+    await writeLiveStatusDashboard(
+      rootDir,
+      state,
+      'Stage 1: Clean-Room Formal Spec & Single-Component Milestones',
+      latestIrStats,
+    );
 
     // ── STAGE 1: Clean-Room Formal Specification & Milestone Contract (ZERO code) ──
     const stage1Path = path.join(state.outDir, 'stage1-formal-spec.md');
@@ -1017,6 +1243,12 @@ export async function runAutonomousPipeline(
                 ];
           state.stage1Done = true;
           await savePipelineState(rootDir, state);
+          await writeLiveStatusDashboard(
+            rootDir,
+            state,
+            `Stage 1 DONE (${state.milestones.length} single-component milestones) -> Starting Stage 2`,
+            latestIrStats,
+          );
         } catch (err) {
           if (err instanceof ImmediateSteerInterrupt) {
             state.steeringLog.push(err.steerMessage);
@@ -1055,6 +1287,7 @@ export async function runAutonomousPipeline(
         'stage',
         `[AutoPipeline:author:${passId}] Launching Author Pass (NO_TESTS=1, DeepThink=${process.env['GEMINI_DEEP_THINK_PHASES']}, KV-Prefix=${forceReset ? 'FRESH' : 'CONTINUOUS'}, KV-Memory=ON)...`,
       );
+      process.env['GEMINI_ACTIVE_PASS_ID'] = passId;
       await runNonInteractive({
         config,
         settings,
@@ -1128,6 +1361,12 @@ export async function runAutonomousPipeline(
 
       const filesBeforeSet = new Set(
         (await listWorkspaceSourceFiles(rootDir)).map((p) => p.replaceAll('\\', '/')),
+      );
+      await writeLiveStatusDashboard(
+        rootDir,
+        state,
+        `Stage 2: Milestone ${ms.id} (${idx + 1}/${state.milestones.length}) — ${ms.title} [Plan -> Anti-Demo Critique -> Stream 1-2 Files -> Build]`,
+        latestIrStats,
       );
       await runAuthorPass(`milestone-${ms.id}`, authorPrompt);
 
@@ -1234,6 +1473,34 @@ export async function runAutonomousPipeline(
 
       state.completedMilestones.push(ms.id);
       await savePipelineState(rootDir, state);
+
+      // Keep the human-inspectable compressed representation continuously up-to-date!
+      // Triggers a batched LLM Semantic Dense-IR compile call ONLY once >=60KB of
+      // uncompiled source accumulates (zero short calls), and mirrors every file immediately.
+      const irSync = await syncDenseLogicCache({
+        rootDir,
+        model: helperModel,
+        outDir: state.outDir,
+        traceFile: state.traceFile,
+        stageTag: `stage2-${ms.id}`,
+        steer,
+        minBytesToInvokeLlm: 35_000,
+      });
+      latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+      const irRatio =
+        latestIrStats.totalIrBytes > 0
+          ? (latestIrStats.totalRawBytes / latestIrStats.totalIrBytes).toFixed(2)
+          : '1.00';
+      steer.emit(
+        'info',
+        `[AutoPipeline:compressed-ir] Mirrored ${latestIrStats.totalFiles} files (${(latestIrStats.totalRawBytes / 1024).toFixed(1)}KB -> ${(latestIrStats.totalIrBytes / 1024).toFixed(1)}KB, ${irRatio}x | LLM-DENSE=${latestIrStats.llmDenseCount}, DET=${latestIrStats.deterministicCount}, compiledNow=${irSync.compiledNow}) -> .gemini/compressed-ir/ALL_COMPRESSED_REPO.md`,
+      );
+      await writeLiveStatusDashboard(
+        rootDir,
+        state,
+        `Stage 2: Completed ${ms.id} (${state.completedMilestones.length}/${state.milestones.length})`,
+        latestIrStats,
+      );
     }
 
     // ── STAGE 3: Clean-Room Adversarial BEFORE/AFTER Diff Review ──
@@ -1460,6 +1727,13 @@ export async function runAutonomousPipeline(
     state.stage5Done = true;
     state.status = verifyExit === 0 ? 'completed' : 'failed';
     await savePipelineState(rootDir, state);
+    latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+    await writeLiveStatusDashboard(
+      rootDir,
+      state,
+      `PIPELINE ${state.status.toUpperCase()} (Review=${state.reviewVerdict}, VerifyExit=${verifyExit})`,
+      latestIrStats,
+    );
 
     const finalReport = [
       `========================================================================`,

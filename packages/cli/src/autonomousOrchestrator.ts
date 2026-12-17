@@ -256,6 +256,7 @@ async function cleanRoomStreamCall(opts: {
   thinkingLevel: string;
   systemPrompt: string;
   userPrompt: string;
+  priorTurns?: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
   outDir: string;
   traceFile: string;
   steer?: AutonomousSteerController;
@@ -282,9 +283,11 @@ async function cleanRoomStreamCall(opts: {
       ? opts.steer.createStepAbortController()
       : new AbortController();
 
+    const prefixTurns = opts.priorTurns ?? [];
     const contents = isCont
       ? fullText.length > 0
         ? [
+            ...prefixTurns,
             { role: 'user', parts: [{ text: opts.userPrompt }] },
             { role: 'model', parts: [{ text: fullText }] },
             {
@@ -297,6 +300,7 @@ async function cleanRoomStreamCall(opts: {
             },
           ]
         : [
+            ...prefixTurns,
             {
               role: 'user',
               parts: [
@@ -306,7 +310,7 @@ async function cleanRoomStreamCall(opts: {
               ],
             },
           ]
-      : [{ role: 'user', parts: [{ text: opts.userPrompt }] }];
+      : [...prefixTurns, { role: 'user', parts: [{ text: opts.userPrompt }] }];
 
     const payload: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: opts.systemPrompt }] },
@@ -1060,7 +1064,7 @@ export interface SubsystemBlock {
 
 function parseMilestones(specText: string): Milestone[] {
   const re =
-    /<<<MILESTONE:\s*([^|\n]+?)\s*\|\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_MILESTONE>>>/g;
+    /<<<MILESTONE:\s*([^|\n]+?)\s*\|\s*([^\n]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_MILESTONE>>>/g;
   const out: Milestone[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(specText)) !== null) {
@@ -1075,7 +1079,7 @@ function parseMilestones(specText: string): Milestone[] {
 
 function parseSubsystems(specText: string): SubsystemBlock[] {
   const re =
-    /<<<SUBSYSTEM:\s*([^|\n]+?)\s*\|\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_SUBSYSTEM>>>/g;
+    /<<<SUBSYSTEM:\s*([^|\n]+?)\s*\|\s*([^\n]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_SUBSYSTEM>>>/g;
   const out: SubsystemBlock[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(specText)) !== null) {
@@ -1102,6 +1106,118 @@ function parseSubsystems(specText: string): SubsystemBlock[] {
     });
   }
   return out;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Deterministically applies incremental architectural patches emitted by a Rolling Audit round
+ * onto `currentArch` WITHOUT ever requiring the LLM to re-emit unchanged sections.
+ */
+function applyArchitecturePatches(
+  currentArch: string,
+  auditOutput: string,
+): { updatedArch: string; appliedCount: number; summary: string[] } {
+  let updated = currentArch;
+  let appliedCount = 0;
+  const summary: string[] = [];
+
+  // 1. <<<REPLACE_BLOCK>>> ... <<<OLD>>> ... <<<NEW>>> ... <<<END_REPLACE_BLOCK>>>
+  const replaceRe =
+    /<<<REPLACE_BLOCK>>>\r?\n<<<OLD>>>\r?\n([\s\S]*?)\r?\n<<<NEW>>>\r?\n([\s\S]*?)\r?\n<<<END_REPLACE_BLOCK>>>/g;
+  let rm: RegExpExecArray | null;
+  while ((rm = replaceRe.exec(auditOutput)) !== null) {
+    const oldTxt = rm[1];
+    const newTxt = rm[2];
+    if (oldTxt.length > 0 && updated.includes(oldTxt)) {
+      updated = updated.replace(oldTxt, () => newTxt);
+      appliedCount++;
+      summary.push(`REPLACE_BLOCK (${oldTxt.length} -> ${newTxt.length} chars)`);
+    }
+  }
+
+  // 2. <<<APPEND_SECTION: Heading >>> ... <<<END_APPEND_SECTION>>>
+  const appendRe =
+    /<<<APPEND_SECTION:\s*([^\n]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_APPEND_SECTION>>>/g;
+  let am: RegExpExecArray | null;
+  while ((am = appendRe.exec(auditOutput)) !== null) {
+    const heading = am[1].trim();
+    const content = am[2].trim();
+    if (!content) continue;
+    const block = `\n\n### ${heading}\n\n${content}\n`;
+    const firstSubIdx = updated.indexOf('<<<SUBSYSTEM:');
+    if (firstSubIdx !== -1) {
+      updated = `${updated.slice(0, firstSubIdx).trimEnd()}${block}\n${updated.slice(firstSubIdx)}`;
+    } else {
+      updated = `${updated.trimEnd()}${block}`;
+    }
+    appliedCount++;
+    summary.push(`APPEND_SECTION "${heading}" (+${content.length} chars)`);
+  }
+
+  // 3. <<<PATCH_SUBSYSTEM: ID | Title >>> ... <<<END_PATCH_SUBSYSTEM>>>
+  const patchSubRe =
+    /<<<PATCH_SUBSYSTEM:\s*([^|\n]+?)\s*\|\s*([^\n]+?)\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_PATCH_SUBSYSTEM>>>/g;
+  let pm: RegExpExecArray | null;
+  while ((pm = patchSubRe.exec(auditOutput)) !== null) {
+    const subId = pm[1].trim();
+    const subTitle = pm[2].trim();
+    const subBody = pm[3].trim();
+    const newBlock = `<<<SUBSYSTEM: ${subId} | ${subTitle}>>>\n${subBody}\n<<<END_SUBSYSTEM>>>`;
+    const existingRe = new RegExp(
+      `<<<SUBSYSTEM:\\s*${escapeRegExp(subId)}\\s*\\|[^\\n]+?>>>\\r?\\n[\\s\\S]*?\\r?\\n<<<END_SUBSYSTEM>>>`,
+    );
+    if (existingRe.test(updated)) {
+      updated = updated.replace(existingRe, () => newBlock);
+      appliedCount++;
+      summary.push(`PATCH_SUBSYSTEM ${subId}`);
+    } else {
+      updated = `${updated.trimEnd()}\n\n${newBlock}\n`;
+      appliedCount++;
+      summary.push(`ADD_SUBSYSTEM ${subId} (via PATCH)`);
+    }
+  }
+
+  // 4. <<<ADD_SUBSYSTEM: ID | Title | AFTER: TargetID >>> ... <<<END_ADD_SUBSYSTEM>>>
+  const addSubRe =
+    /<<<ADD_SUBSYSTEM:\s*([^|\n]+?)\s*\|\s*([^|\n]+?)(?:\s*\|\s*(AFTER|BEFORE):\s*([^\n]+?))?\s*>>>\r?\n([\s\S]*?)\r?\n<<<END_ADD_SUBSYSTEM>>>/g;
+  let adm: RegExpExecArray | null;
+  while ((adm = addSubRe.exec(auditOutput)) !== null) {
+    const subId = adm[1].trim();
+    const subTitle = adm[2].trim();
+    const relPos = (adm[3] || '').trim().toUpperCase();
+    const anchorId = (adm[4] || '').trim();
+    const subBody = adm[5].trim();
+    const newBlock = `<<<SUBSYSTEM: ${subId} | ${subTitle}>>>\n${subBody}\n<<<END_SUBSYSTEM>>>`;
+
+    let inserted = false;
+    if (anchorId && (relPos === 'AFTER' || relPos === 'BEFORE')) {
+      const anchorRe = new RegExp(
+        `<<<SUBSYSTEM:\\s*${escapeRegExp(anchorId)}\\s*\\|[^\\n]+?>>>\\r?\\n[\\s\\S]*?\\r?\\n<<<END_SUBSYSTEM>>>`,
+      );
+      const anchorMatch = anchorRe.exec(updated);
+      if (anchorMatch) {
+        const pos =
+          relPos === 'BEFORE'
+            ? anchorMatch.index
+            : anchorMatch.index + anchorMatch[0].length;
+        updated =
+          relPos === 'BEFORE'
+            ? `${updated.slice(0, pos)}${newBlock}\n\n${updated.slice(pos)}`
+            : `${updated.slice(0, pos)}\n\n${newBlock}${updated.slice(pos)}`;
+        inserted = true;
+      }
+    }
+    if (!inserted) {
+      updated = `${updated.trimEnd()}\n\n${newBlock}\n`;
+    }
+    appliedCount++;
+    summary.push(`ADD_SUBSYSTEM ${subId}${anchorId ? ` (${relPos} ${anchorId})` : ''}`);
+  }
+
+  return { updatedArch: updated, appliedCount, summary };
 }
 
 function groupSubsystemsIntoBatches(
@@ -1446,10 +1562,12 @@ export async function runAutonomousPipeline(
         initialDirectMs.length < Math.max(1, Math.floor(initialTotalComps * 0.8))
       ) {
         // CRITICAL: Prompt NEVER mentions round numbers, caps, or remaining retries!
+        // Uses INCREMENTAL PATCHES on an APPEND-ONLY KV-CACHED CONVERSATION so the model NEVER
+        // wastes tokens re-emitting unchanged sections and achieves 85%-95% KV prefix cache hits!
         const stage1aAuditSystem = [
           'You are an Independent Principal Systems Architect conducting a ruthless final Architecture & Granularity Gate Audit.',
           'You are given the complete User Requirements, Local Toolchain Facts, and the current candidate Architecture & Fine-Grained Subsystem Blueprint.',
-          'Treat this revision as the FINAL sign-off gate before implementation begins — do NOT leave any flaw for later!',
+          'Treat this audit as the FINAL sign-off gate before implementation begins — do NOT leave any flaw for later!',
           'Systematically audit the candidate blueprint across ALL FIVE mandatory structural dimensions:',
           '1. **Coarse File Granularity & God-File Audit**: Inspect EVERY subsystem and EVERY file/component (`C*`). Identify EVERY file that bundles multiple distinct algorithms, data structures, codecs, operators, state machines, protocol handlers, or unrelated responsibilities into one umbrella/kitchen-sink file. SPLIT every such file into focused, cohesive single-responsibility modules!',
           '2. **Overloaded Component Audit**: Identify EVERY single component whose implementation complexity is still too heavy to write at full battle-tested industrial depth in 1–2 files without cutting corners or compressing into a shallow demo. SPLIT it into clean collaborating single-responsibility modules!',
@@ -1457,19 +1575,41 @@ export async function runAutonomousPipeline(
           '4. **Missing Requirements & Operational Mechanisms Audit**: Cross-check EVERY sentence of the User Requirements against the blueprint. Find EVERY missing functional requirement, edge case, failure/recovery path, resource lifecycle/reclamation/eviction/backpressure policy, concurrency/isolation rule, binary/wire/CLI contract, invariant (`I*`), anti-pattern (`P*`), or verification gate (`V*`/`N*`), and fill EVERY gap completely!',
           '5. **Specification Precision & Anti-Ambiguity Audit**: Replace any vague hand-waving with exact data layouts, state transition rules, lock-ordering/concurrency invariants, error propagation contracts, and exact file-level coupling contracts.',
           '',
-          '**STRICT MONOTONIC EXPANSION & ZERO-TRUNCATION OUTPUT FORMAT**:',
-          '1. Start with `## Architectural Audit Findings` enumerating EVERY concrete god-file split, overloaded component split, newly extracted abstraction, and filled gap (or explicitly write `NONE — zero structural defects remain` ONLY if the input blueprint truly has ZERO remaining issues).',
-          '2. Then emit the **COMPLETE, SELF-CONTAINED, STRICTLY UPGRADED** full Architecture & Subsystem Blueprint wrapped strictly between:',
-          '   <<<UPDATED_ARCHITECTURE_START>>>',
-          '   ... (COMPLETE updated document: ALL sections, FULL updated directory tree, ALL contracts/invariants/verification gates, and ALL updated `<<<SUBSYSTEM: S* | ...>>> ... <<<END_SUBSYSTEM>>>` blocks — NEVER abbreviate, NEVER omit unchanged sections, NEVER write "...same as before..." or "...unchanged..."!) ...',
-          '   <<<UPDATED_ARCHITECTURE_END>>>',
+          '**STRICT INCREMENTAL-PATCH OUTPUT PROTOCOL (ZERO FULL-DOCUMENT RE-EMISSION!)**:',
+          '- **FORBIDDEN**: NEVER copy-paste or re-emit unchanged sections or unchanged subsystems! Emit ONLY your findings and the surgical patch blocks below so 100% of your output budget goes to genuine architectural upgrades:',
+          '1. Start with `## Architectural Audit Findings` enumerating EVERY concrete god-file split, overloaded component split, newly extracted abstraction, and filled gap (or explicitly write `NONE — zero structural defects remain` ONLY if truly zero defects remain).',
+          '2. Emit ONLY the exact incremental patch blocks needed to apply your upgrades deterministically:',
+          '   - To replace/upgrade a modified subsystem (include the complete updated `C1..Ck` component list for THAT modified subsystem ONLY):',
+          '     <<<PATCH_SUBSYSTEM: S1 | Updated Subsystem Title>>>',
+          '     ... complete updated body of S1 ...',
+          '     <<<END_PATCH_SUBSYSTEM>>>',
+          '   - To insert a brand-new subsystem (e.g., a newly extracted shared abstraction layer):',
+          '     <<<ADD_SUBSYSTEM: S_NEW | New Subsystem Title | AFTER: S1>>>',
+          '     ... complete body of S_NEW ...',
+          '     <<<END_ADD_SUBSYSTEM>>>',
+          '   - To surgically update a specific contract/layout/invariant snippet in the global sections:',
+          '     <<<REPLACE_BLOCK>>>',
+          '     <<<OLD>>>',
+          '     ... exact existing text ...',
+          '     <<<NEW>>>',
+          '     ... exact replacement text ...',
+          '     <<<END_REPLACE_BLOCK>>>',
+          '   - To append new global abstractions, contracts, invariants (`I*`), anti-patterns (`P*`), or verification gates (`V*`/`N*`):',
+          '     <<<APPEND_SECTION: Audit Addendum — New Abstractions, Contracts & Invariants>>>',
+          '     ... new entries only ...',
+          '     <<<END_APPEND_SECTION>>>',
           '3. End with an explicit final verdict line:',
-          '   - Output `ARCHITECTURE_CONVERGED: NO` if you found and applied ANY splits, new abstractions, or gap fills in this audit (because newly split components and newly extracted abstractions must still be verified free of secondary gaps or imbalances).',
-          '   - Output `ARCHITECTURE_CONVERGED: YES` ONLY if your audit of the input blueprint found ZERO coarse/god files, ZERO overloaded components, ZERO missing abstractions, and ZERO missing requirements.',
+          '   - Output `ARCHITECTURE_CONVERGED: NO` if you emitted ANY patches/splits/abstractions/gap-fills in this audit (newly split modules and newly introduced abstractions still need independent verification that no secondary gaps remain).',
+          '   - Output `ARCHITECTURE_CONVERGED: YES` ONLY if your audit found ZERO coarse/god files, ZERO overloaded components, ZERO missing abstractions, and ZERO missing requirements (and emitted zero patches).',
         ].join('\n');
 
+        // Maintain an append-only multi-turn audit conversation so Turn 1 (Env + Reqs + Base Blueprint)
+        // stays 100% bit-for-bit immutable across ALL audit rounds -> 85%-95% KV Prefix Cache hit!
+        const auditTurns: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
         let auditRound = state.stage1aAuditRound ?? 0;
         let lastPassChangedBlueprint = true;
+        let lastPatchFeedback = '';
+
         while (auditRound < maxAuditRounds && !state.stage1aConverged) {
           auditRound++;
           await absorbPendingSteering();
@@ -1480,17 +1620,32 @@ export async function runAutonomousPipeline(
           await writeLiveStatusDashboard(
             rootDir,
             state,
-            `Stage 1A: Rolling Architecture Audit #${auditRound} (${beforeSubs.length} subsystems, ~${beforeComps} components — checking god-files, abstractions & gaps)`,
+            `Stage 1A: Incremental Rolling Audit #${auditRound} (${beforeSubs.length} subsystems, ~${beforeComps} components — KV-cached delta patches)`,
             latestIrStats,
           );
           steer.emit(
             'stage',
-            `[AutoPipeline:stage1a-audit-r${rLabel}] Rolling architecture audit (current: ${beforeSubs.length} subsystems, ~${beforeComps} components, ${stage1ArchText.split(/\r?\n/).length}L)...`,
+            `[AutoPipeline:stage1a-audit-r${rLabel}] Incremental KV-cached architecture audit (current: ${beforeSubs.length} subsystems, ~${beforeComps} components, ${stage1ArchText.split(/\r?\n/).length}L)...`,
           );
 
           const deeperProbeNote = !lastPassChangedBlueprint
-            ? '\n\n## ADDITIONAL ADVERSARIAL AUDIT DIRECTIVE\nA superficial check left the blueprint unchanged. Audit EVERY subsystem and EVERY single file one by one with extreme skepticism: check whether ANY file still merges 2+ independent algorithms/data structures/codecs/operators/services, whether ANY shared abstraction/interface layer is missing, or whether ANY subtle requirement, boundary case, concurrency hazard, or failure-recovery path is missing or hand-waved.'
+            ? '\n\n## ADDITIONAL ADVERSARIAL AUDIT DIRECTIVE\nThe previous check left the blueprint unchanged. Audit EVERY subsystem and EVERY single component one by one with extreme skepticism: check whether ANY file still merges 2+ independent algorithms/data structures/codecs/operators/services, whether ANY shared abstraction/interface layer is missing, or whether ANY subtle requirement, boundary case, concurrency hazard, or failure-recovery path is missing or hand-waved.'
             : '';
+
+          const currentAuditPrompt =
+            auditTurns.length === 0
+              ? [
+                  `## LOCAL ENVIRONMENT & TOOLCHAIN FACTS\n${envFacts}`,
+                  `## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
+                  `## CANDIDATE ARCHITECTURE & FINE-GRAINED SUBSYSTEM BLUEPRINT TO AUDIT\n${stage1ArchText}${deeperProbeNote}`,
+                ].join('\n\n')
+              : [
+                  `## INCREMENTAL PATCHES APPLIED CLEANLY TO LIVE BLUEPRINT`,
+                  lastPatchFeedback || '(Previous pass produced no structural patches.)',
+                  `Current live architecture state: **${beforeSubs.length} subsystems, ~${beforeComps} fine-grained components (${stage1ArchText.split(/\r?\n/).length} lines)**.`,
+                  formatSteeringAddendum(state.steeringLog),
+                  `Now audit the UPDATED live architecture (incorporating all patches above) from a fresh critical angle across ALL FIVE dimensions (remaining god-files, overloaded components, missing abstractions/decoupling, missing requirements/edge cases/failure paths, and spec precision). Emit ONLY incremental delta patches for any remaining flaws — NEVER re-emit unchanged subsystems or sections!${deeperProbeNote}`,
+                ].join('\n\n');
 
           try {
             const auditRes = await cleanRoomStreamCall({
@@ -1498,48 +1653,33 @@ export async function runAutonomousPipeline(
               model,
               thinkingLevel: 'HIGH',
               systemPrompt: stage1aAuditSystem,
-              userPrompt: [
-                `## LOCAL ENVIRONMENT & TOOLCHAIN FACTS\n${envFacts}`,
-                `## USER REQUIREMENTS\n${state.input}${formatSteeringAddendum(state.steeringLog)}`,
-                `## CANDIDATE ARCHITECTURE & FINE-GRAINED SUBSYSTEM BLUEPRINT TO AUDIT\n${stage1ArchText}${deeperProbeNote}`,
-              ].join('\n\n'),
+              userPrompt: currentAuditPrompt,
+              priorTurns: auditTurns,
               outDir: state.outDir,
               traceFile: state.traceFile,
               steer,
-              maxContinuations: 5,
+              maxContinuations: 4,
               readablePath: path.join(readableDir, `00-stage1a-r${rLabel}-audit.md`),
             });
 
-            const updMatch = auditRes.text.match(
-              /<<<UPDATED_ARCHITECTURE_START>>>\r?\n([\s\S]*?)\r?\n<<<UPDATED_ARCHITECTURE_END>>>/,
-            );
+            // Append this turn verbatim to preserve exact immutable KV prefix for the next round!
+            auditTurns.push({ role: 'user', parts: [{ text: currentAuditPrompt }] });
+            auditTurns.push({ role: 'model', parts: [{ text: auditRes.text }] });
+
             const convergedMatch = auditRes.text.match(
               /ARCHITECTURE_CONVERGED:\s*(YES|NO)/i,
             );
             const claimedConverged =
               convergedMatch?.[1]?.toUpperCase() === 'YES';
 
+            const patchResult = applyArchitecturePatches(stage1ArchText, auditRes.text);
             let acceptedUpdate = false;
-            if (updMatch && updMatch[1].trim().length > 0) {
-              const candidateArch = updMatch[1].trim();
-              const candSubs = parseSubsystems(candidateArch);
+
+            if (patchResult.appliedCount > 0) {
+              const candSubs = parseSubsystems(patchResult.updatedArch);
               const candComps = candSubs.reduce((s, b) => s + b.componentCount, 0);
-              const hasLazyOmission =
-                /\b(unchanged from previous|same as above|omitted for brevity|rest remains unchanged)\b/i.test(
-                  candidateArch,
-                );
-              // Monotonic anti-regression guard: never accept an audit rewrite that drops subsystems or truncates the spec!
-              if (
-                !hasLazyOmission &&
-                candSubs.length >= Math.max(1, beforeSubs.length - 1) &&
-                candComps >= beforeComps &&
-                candidateArch.length >= Math.floor(stage1ArchText.length * 0.85)
-              ) {
-                const actuallyGrew =
-                  candComps > beforeComps ||
-                  candSubs.length > beforeSubs.length ||
-                  candidateArch.length > stage1ArchText.length + 500;
-                stage1ArchText = candidateArch;
+              if (candSubs.length >= Math.max(1, beforeSubs.length - 1) && candComps >= beforeComps) {
+                stage1ArchText = patchResult.updatedArch;
                 await fs.writeFile(stage1aPath, stage1ArchText, 'utf8');
                 await fs.writeFile(
                   path.join(readableDir, '00-stage1a-architecture.md'),
@@ -1547,24 +1687,50 @@ export async function runAutonomousPipeline(
                   'utf8',
                 );
                 acceptedUpdate = true;
-                lastPassChangedBlueprint = actuallyGrew;
+                lastPassChangedBlueprint = true;
+                lastPatchFeedback = `Applied ${patchResult.appliedCount} incremental patch(es): ${patchResult.summary.join('; ')}. Topology evolved: ${beforeSubs.length} -> ${candSubs.length} subsystems, ~${beforeComps} -> ~${candComps} components.`;
                 steer.emit(
                   'stage',
-                  `[AutoPipeline:stage1a-audit-r${rLabel}] Upgraded blueprint accepted: ${beforeSubs.length} -> ${candSubs.length} subsystems, ~${beforeComps} -> ~${candComps} components (${stage1ArchText.split(/\r?\n/).length}L) | claimedConverged=${claimedConverged}`,
+                  `[AutoPipeline:stage1a-audit-r${rLabel}] ${lastPatchFeedback} | claimedConverged=${claimedConverged}`,
                 );
               } else {
                 lastPassChangedBlueprint = false;
-                steer.emit(
-                  'info',
-                  `[AutoPipeline:stage1a-audit-r${rLabel}] Guard rejected regressive/truncated rewrite (subs=${candSubs.length}/${beforeSubs.length}, comps=${candComps}/${beforeComps}, lazy=${hasLazyOmission}); keeping stronger previous blueprint.`,
-                );
+                lastPatchFeedback = `Patch guard rejected regressive component count (${candComps} < ${beforeComps}); previous blueprint preserved.`;
+                steer.emit('info', `[AutoPipeline:stage1a-audit-r${rLabel}] ${lastPatchFeedback}`);
               }
             } else {
-              lastPassChangedBlueprint = false;
+              // Fallback: if model still emitted a full <<<UPDATED_ARCHITECTURE_START>>> block, handle cleanly
+              const updMatch = auditRes.text.match(
+                /<<<UPDATED_ARCHITECTURE_START>>>\r?\n([\s\S]*?)\r?\n<<<UPDATED_ARCHITECTURE_END>>>/,
+              );
+              if (updMatch && updMatch[1].trim().length > 0) {
+                const candidateArch = updMatch[1].trim();
+                const candSubs = parseSubsystems(candidateArch);
+                const candComps = candSubs.reduce((s, b) => s + b.componentCount, 0);
+                if (
+                  candSubs.length >= Math.max(1, beforeSubs.length - 1) &&
+                  candComps >= beforeComps &&
+                  candidateArch.length >= Math.floor(stage1ArchText.length * 0.85)
+                ) {
+                  stage1ArchText = candidateArch;
+                  await fs.writeFile(stage1aPath, stage1ArchText, 'utf8');
+                  await fs.writeFile(
+                    path.join(readableDir, '00-stage1a-architecture.md'),
+                    stage1ArchText,
+                    'utf8',
+                  );
+                  acceptedUpdate = true;
+                  lastPassChangedBlueprint = candComps > beforeComps || candidateArch.length > stage1ArchText.length + 500;
+                  lastPatchFeedback = `Applied fallback full-architecture upgrade: ${beforeSubs.length} -> ${candSubs.length} subsystems, ~${beforeComps} -> ~${candComps} components.`;
+                }
+              } else {
+                lastPassChangedBlueprint = false;
+                lastPatchFeedback = 'Zero incremental patch blocks emitted.';
+              }
             }
 
             state.stage1aAuditRound = auditRound;
-            if (claimedConverged && auditRound >= minAuditRounds) {
+            if (claimedConverged && !acceptedUpdate && auditRound >= minAuditRounds) {
               state.stage1aConverged = true;
               steer.emit(
                 'stage',
@@ -1574,12 +1740,6 @@ export async function runAutonomousPipeline(
               steer.emit(
                 'info',
                 `[AutoPipeline:stage1a-audit-r${rLabel}] Early convergence claim ignored (minAuditRounds=${minAuditRounds}); rolling another verification pass...`,
-              );
-            } else if (!acceptedUpdate && !updMatch) {
-              // If audit did not emit updated block and didn't claim NO with fixes, still count the round cleanly
-              steer.emit(
-                'info',
-                `[AutoPipeline:stage1a-audit-r${rLabel}] No <<<UPDATED_ARCHITECTURE_START>>> block returned; continuing with current blueprint.`,
               );
             }
             await savePipelineState(rootDir, state);

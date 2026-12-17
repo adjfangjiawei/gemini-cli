@@ -248,25 +248,86 @@ export class LoggingContentGenerator implements ContentGenerator {
       const seqStr = String(callSeq).padStart(3, '0');
       const safeRole = String(role).replace(/[^a-zA-Z0-9_-]/g, '_');
       const prefix = path.join(dumpDir, `call-${seqStr}-${safeRole}-${kind}`);
+      const allParts =
+        candidates?.flatMap((c) => c.content?.parts ?? []) ?? [];
+      let thought = '';
+      let text = '';
+      const functionCalls: Array<{ name: string; args: unknown }> = [];
+      for (const p of allParts) {
+        if (typeof p.text === 'string') {
+          if (p.thought) thought += p.text;
+          else text += p.text;
+        }
+        if (p.functionCall) {
+          functionCalls.push({
+            name: p.functionCall.name ?? 'unknown',
+            args: p.functionCall.args ?? {},
+          });
+        }
+      }
+      const finishReason =
+        [...(candidates ?? [])]
+          .reverse()
+          .find((c) => c.finishReason)?.finishReason ?? null;
+      const errObj = error
+        ? {
+            message: error instanceof Error ? error.message : String(error),
+            stack: error instanceof Error ? error.stack : undefined,
+          }
+        : null;
       const payload = {
         timestamp: new Date().toISOString(),
         callSeq,
         kind,
         role,
+        stage: process.env['GEMINI_ACTIVE_PASS_ID']?.trim() || role,
         model,
         durationMs,
+        finishReason,
+        chunkCount: candidates?.length ?? 0,
         usageMetadata: usageMetadata ?? null,
-        candidates: candidates ?? [],
-        error: error
-          ? {
-              message: error instanceof Error ? error.message : String(error),
-              stack: error instanceof Error ? error.stack : undefined,
-            }
-          : null,
+        thoughtChars: thought.length,
+        textChars: text.length,
+        thought,
+        text,
+        functionCalls,
+        error: errObj,
       };
       fs.writeFileSync(
         `${prefix}-response.json`,
         safeJsonStringify(payload, 2),
+        'utf8',
+      );
+      const mdSections = [
+        `# API Response Call #${seqStr} (${payload.stage} | ${model})`,
+        ``,
+        `- **Timestamp**: ${payload.timestamp}`,
+        `- **Duration**: ${(durationMs / 1000).toFixed(1)}s | **Finish**: \`${finishReason ?? '-'}\` | **SSE Chunks**: ${payload.chunkCount}`,
+        `- **Tokens**: prompt=${usageMetadata?.promptTokenCount ?? 0}, cached=${usageMetadata?.cachedContentTokenCount ?? 0}, candidates=${usageMetadata?.candidatesTokenCount ?? 0}, thoughts=${usageMetadata?.thoughtsTokenCount ?? 0}`,
+        `- **Chars**: thought=${thought.length}, text=${text.length}, toolCalls=${functionCalls.length}`,
+      ];
+      if (errObj) {
+        mdSections.push(``, `## Error`, ``, '```', errObj.message, '```');
+      }
+      if (thought.length > 0) {
+        mdSections.push(``, `## Thinking Chain`, ``, thought);
+      }
+      if (text.length > 0) {
+        mdSections.push(``, `## Output`, ``, text);
+      }
+      if (functionCalls.length > 0) {
+        mdSections.push(
+          ``,
+          `## Tool Calls (${functionCalls.length})`,
+          ``,
+          '```json',
+          safeJsonStringify(functionCalls, 2),
+          '```',
+        );
+      }
+      fs.writeFileSync(
+        `${prefix}-response.md`,
+        mdSections.join('\n') + '\n',
         'utf8',
       );
     } catch {

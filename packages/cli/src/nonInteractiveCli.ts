@@ -379,7 +379,7 @@ export async function runNonInteractive(
       let phase1ReadBatches = 0;
       let consecutiveShortTurns = 0;
       let streamDropRecoveries = 0;
-      const MAX_STREAM_DROP_RECOVERIES = 4;
+      const MAX_STREAM_DROP_RECOVERIES = 8;
       const flushedAcrossRecoveries: string[] = [];
       let invalidStreamError: string | undefined;
       let fatalLoopOrLimitError: string | undefined;

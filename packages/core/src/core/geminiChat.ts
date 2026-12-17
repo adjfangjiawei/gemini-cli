@@ -727,6 +727,8 @@ export class GeminiChat {
 
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           let isConnectionPhase = true;
+          let streamedWriteChars = 0;
+          let sawStreamingWriteFence = false;
           try {
             if (attempt > 0) {
               yield { type: StreamEventType.RETRY };
@@ -750,6 +752,18 @@ export class GeminiChat {
             );
             isConnectionPhase = false;
             for await (const chunk of stream) {
+              for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+                if (typeof part.text === 'string' && !part.thought) {
+                  streamedWriteChars += part.text.length;
+                  if (
+                    !sawStreamingWriteFence &&
+                    (part.text.includes('<<<WRITE_FILE:') ||
+                      part.text.includes('<<<END_WRITE_FILE:'))
+                  ) {
+                    sawStreamingWriteFence = true;
+                  }
+                }
+              }
               yield { type: StreamEventType.CHUNK, value: chunk };
             }
 
@@ -788,6 +802,25 @@ export class GeminiChat {
               // Connection phase errors have already been retried by retryWithBackoff.
               // If they bubble up here, they are exhausted or fatal.
               throw error;
+            }
+
+            // CRITICAL ANTI-WASTE GUARD:
+            // If substantial streaming file output was ALREADY emitted (and LIVE-flushed to disk
+            // by StreamingIncrementalMaterializer) before an upstream 600s cutoff / mid-stream drop,
+            // DO NOT blind-retry the identical prompt from file #1 (which would waste 10+ minutes
+            // re-emitting already-flushed files!). Immediately surface InvalidStreamError so
+            // nonInteractiveCli's STREAM DROP RECOVERY resumes cleanly from the exact next file.
+            if (sawStreamingWriteFence || streamedWriteChars >= 4000) {
+              process.stderr.write(
+                `[GeminiChat] Mid-stream drop after ${streamedWriteChars} streamed chars (sawWriteFence=${sawStreamingWriteFence}); skipping blind from-scratch retry so caller can resume incrementally.\n`,
+              );
+              if (error instanceof InvalidStreamError) {
+                throw error;
+              }
+              throw new InvalidStreamError(
+                `Mid-stream drop after ${streamedWriteChars} streamed chars: ${error instanceof Error ? error.message : String(error)}`,
+                'NO_FINISH_REASON',
+              );
             }
 
             // Check if the error is retryable (e.g., transient SSL errors

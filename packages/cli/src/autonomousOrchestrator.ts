@@ -636,7 +636,7 @@ async function syncDenseLogicCache(opts: {
 async function buildCompressedWorkspaceSnapshot(
   rootDir: string,
   label: string,
-  maxBytes = 420_000,
+  maxBytes = 1_600_000,
 ): Promise<{ text: string; fileCount: number; totalLines: number }> {
   const files = await listWorkspaceSourceFiles(rootDir);
   const cacheDir = path.join(rootDir, '.gemini', 'dense-nl-cache');
@@ -951,9 +951,12 @@ export async function runAutonomousPipeline(
         '4. External Formal Verification Requirements (Positive Proof Gates `V1..Vq` + Mandatory Negative Counterexample/Mutation Proofs `N1..Nr`).',
         '5. Concrete Strict Bottom-Up Milestone Schedule wrapped strictly as:',
         '   <<<MILESTONE: M1 | Short Title>>>',
-        '   Exact permanent files/libraries to implement in this bottom-up layer, exact interfaces, exact library-target compilation gate command.',
+        '   - Exact permanent files/libraries to implement in this bottom-up layer (keep each milestone focused on ONE cohesive subsystem or sub-layer of ~4–10 files so EVERY file gets full industrial depth instead of being compressed!).',
+        '   - Exact public interfaces, data structures, and algorithms.',
+        '   - **Mandatory Boundary & Edge-Case Checklist (`E1..Ek`)**: enumerate every arithmetic/size overflow guard, concurrency/latch race, partial-I/O/crash/corruption path, degenerate/NULL/NaN/empty input, and memory-limit/spill boundary that MUST be handled in code.',
+        '   - Exact library-target compilation gate command (if running on Windows host targeting WSL2, wrap with `wsl -e bash -lc "cd <wsl_root> && ..."`).',
         '   <<<END_MILESTONE>>>',
-        '   For small tasks emit 1 milestone; for large multi-subsystem projects emit 4–8 strict bottom-up dependency layers with ZERO stubs/TODOs/demo code.',
+        '   **ADAPTIVE GRANULARITY RULE (ANTI-SHALLOW-COMPRESSION):** NEVER cram 2–3 complex subsystems (18–25+ files) into one milestone—that forces shallow 350-line textbook sketches and triggers stream timeouts! For small tasks emit 1 milestone; for medium projects emit 4–8; for large multi-subsystem systems (e.g., 10–15+ subsystems) emit **12–24 strict bottom-up milestones** (1 cohesive library target or sub-module per milestone, ~4–10 files each) so EVERY single module achieves maximum algorithmic density and exhaustive edge-case depth with ZERO stubs/TODOs/demo code.',
         '6. Author AI is PHYSICALLY FORBIDDEN from writing test files (`GEMINI_AUTHOR_NO_TESTS=1`).',
       ].join('\n');
 
@@ -1007,12 +1010,20 @@ export async function runAutonomousPipeline(
       process.env['GEMINI_DEEP_THINK_PHASES'] = '1';
     }
 
-    const runAuthorPass = async (passId: string, promptText: string) => {
+    let authorSessionInitialized = false;
+    const runAuthorPass = async (
+      passId: string,
+      promptText: string,
+      forceReset = false,
+    ) => {
       const client = config.getGeminiClient();
-      await client.resetChat();
+      if (forceReset || !authorSessionInitialized) {
+        await client.resetChat();
+        authorSessionInitialized = true;
+      }
       steer.emit(
         'stage',
-        `[AutoPipeline:author:${passId}] Launching Author Epoch (NO_TESTS=1, DeepThink=${process.env['GEMINI_DEEP_THINK_PHASES']}, KV-Memory=ON)...`,
+        `[AutoPipeline:author:${passId}] Launching Author Pass (NO_TESTS=1, DeepThink=${process.env['GEMINI_DEEP_THINK_PHASES']}, KV-Prefix=${forceReset ? 'FRESH' : 'CONTINUOUS'}, KV-Memory=ON)...`,
       );
       await runNonInteractive({
         config,
@@ -1021,6 +1032,15 @@ export async function runAutonomousPipeline(
         prompt_id: `${prompt_id}-${passId}`,
       });
     };
+
+    const authorRulesBlock = [
+      `## MANDATORY AUTHOR EXECUTION RULES`,
+      `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets (\`add_library\` / \`add_subdirectory\`) from the bottom up. NEVER write a throwaway demo \`main.cpp\` or toy temporary \`CMakeLists.txt\` just to iterate later—each layer compiles its own real permanent library target cleanly and NEVER rewrites finished lower layers!`,
+      `2. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (each completed file is flushed to disk LIVE during streaming with zero timeout loss!), then run your library/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
+      `3. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
+      `4. **HIGH LOGIC DENSITY & EXHAUSTIVE EDGE-CASE DEPTH (NO SHALLOW SKETCHES, NO BOILERPLATE PADDING)**: Every file MUST be high-information-density, battle-hardened systems code. Collapse repetitive enum-to-string/dispatch switches, copy-pasted 1-line factory methods, and overload/wrapper bloat into compact X-macros or data-driven \`constexpr\` tables—at least 80% of every \`.cpp\` file MUST be real algorithmic/protocol logic, data-structure mechanics, and edge-case handling (never low-density mechanical template padding!). Implement EVERY algorithm at full production depth and explicitly handle EVERY boundary condition in this milestone's \`E1..Ek\` checklist (integer/size overflow guards, oversize bypass & cache-line padding, exception/RAII safety on partial failure, partial I/O / \`EINTR\` / torn-write / corruption rejection, fine-grained concurrency races, degenerate/NULL/NaN/Inf/empty inputs, and disk-spill limits). Never cut corners or emit simplified happy-path approximations.`,
+      `5. **REAL BUILD GATE**: Compile this layer's real target(s) with the local compiler and resolve all errors before finishing this milestone.`,
+    ].join('\n');
 
     for (let idx = 0; idx < state.milestones.length; idx++) {
       const ms = state.milestones[idx];
@@ -1032,45 +1052,49 @@ export async function runAutonomousPipeline(
       await absorbPendingSteering();
       if (steer.isUserCancelled()) break;
 
-      if (idx > 0) {
-        await syncDenseLogicCache({
+      let authorPrompt: string;
+      if (!authorSessionInitialized) {
+        // First Author pass in this process: load the full immutable Turn-0 KV prefix
+        // (Env + Stage-1 Spec + User Requirement + up to 1.6MB full workspace context if resuming).
+        const curSnap = await buildCompressedWorkspaceSnapshot(
           rootDir,
-          model: helperModel,
-          outDir: state.outDir,
-          traceFile: state.traceFile,
-          stageTag: `stage2-pre-${ms.id}`,
-          steer,
-          minBytesToInvokeLlm: 12_000,
-        });
+          `CURRENT_STATE_BEFORE_${ms.id}`,
+          1_600_000,
+        );
+        authorPrompt = [
+          `<preloaded_context>`,
+          `## ENVIRONMENT FACTS\n${envFacts}`,
+          `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
+          curSnap.fileCount > 0
+            ? `## CURRENT CODEBASE CONTEXT (${curSnap.fileCount} files, ${curSnap.totalLines} LOC)\n${curSnap.text}`
+            : `## CURRENT CODEBASE\n(Empty greenfield workspace)`,
+          `</preloaded_context>`,
+          ``,
+          `# ORIGINAL USER REQUIREMENT`,
+          state.input,
+          formatSteeringAddendum(state.steeringLog),
+          ``,
+          `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
+          ms.body,
+          ``,
+          authorRulesBlock,
+        ].join('\n');
+      } else {
+        // Continuous KV-Cached Author Session: DO NOT resetChat() and DO NOT re-dump Stage-1 Spec!
+        // All earlier milestones' full headers, code, and Stage-1 contract remain live in the KV prefix,
+        // maximizing implicit prefix cache hits (80%–95%) and full-context continuity across layers.
+        authorPrompt = [
+          `<preloaded_context>`,
+          `Previous milestone(s) completed cleanly and remain live in your active KV-cached context above.`,
+          `</preloaded_context>`,
+          formatSteeringAddendum(state.steeringLog),
+          ``,
+          `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
+          ms.body,
+          ``,
+          authorRulesBlock,
+        ].join('\n');
       }
-      const curSnap = await buildCompressedWorkspaceSnapshot(
-        rootDir,
-        `CURRENT_STATE_BEFORE_${ms.id}`,
-        350_000,
-      );
-
-      const authorPrompt = [
-        `<preloaded_context>`,
-        `## ENVIRONMENT FACTS\n${envFacts}`,
-        `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
-        curSnap.fileCount > 0
-          ? `## CURRENT CODEBASE COMPRESSED LOGIC IR (${curSnap.fileCount} files, ${curSnap.totalLines} LOC)\n${curSnap.text}`
-          : `## CURRENT CODEBASE\n(Empty greenfield workspace)`,
-        `</preloaded_context>`,
-        ``,
-        `# ORIGINAL USER REQUIREMENT`,
-        state.input,
-        formatSteeringAddendum(state.steeringLog),
-        ``,
-        `# ACTIVE MILESTONE (${idx + 1}/${state.milestones.length}): ${ms.id} — ${ms.title}`,
-        ms.body,
-        ``,
-        `## MANDATORY AUTHOR EXECUTION RULES`,
-        `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets (\`add_library\` / \`add_subdirectory\`) from the bottom up. NEVER write a throwaway demo \`main.cpp\` or toy temporary \`CMakeLists.txt\` just to iterate later—each layer compiles its own real permanent library target cleanly and NEVER rewrites finished lower layers!`,
-        `2. **ZERO SHORT CALLS & ZERO-STALL STREAMING WRITES**: NEVER pack many large files into a single \`batch_ops({ writes: [...] })\` JSON call (it stalls SSE server buffering!). Stream all new/large files directly in plain text using exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (each completed file is flushed to disk LIVE during streaming with zero timeout loss!), then run your library/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
-        `3. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
-        `4. **REAL BUILD GATE**: Compile this layer's real target(s) with the local compiler and resolve all errors before finishing this milestone.`,
-      ].join('\n');
 
       const filesBeforeSet = new Set(
         (await listWorkspaceSourceFiles(rootDir)).map((p) => p.replaceAll('\\', '/')),
@@ -1158,16 +1182,9 @@ export async function runAutonomousPipeline(
           'info',
           `[AutoPipeline:stage2:${ms.id}] Completion gate failed (${gate.reasons.join(' | ')}); launching remediation pass ${retry}/2...`,
         );
-        const curRetrySnap = await buildCompressedWorkspaceSnapshot(
-          rootDir,
-          `INCOMPLETE_STATE_${ms.id}_RETRY${retry}`,
-          350_000,
-        );
         const remediationPrompt = [
           `<preloaded_context>`,
-          `## ENVIRONMENT FACTS\n${envFacts}`,
-          `## STAGE-1 FORMAL SPECIFICATION CONTRACT (IMMUTABLE)\n${stage1Text}`,
-          `## CURRENT WORKSPACE FILES (${curRetrySnap.fileCount} files, ${curRetrySnap.totalLines} LOC)\n${curRetrySnap.text}`,
+          `Continuing on the active KV-cached session to complete ${ms.id}.`,
           `</preloaded_context>`,
           ``,
           `# MILESTONE ${ms.id} INCOMPLETE — MANDATORY REMEDIATION PASS (${retry}/2)`,
@@ -1220,7 +1237,8 @@ export async function runAutonomousPipeline(
         const stage3System = [
           'You are Stage-3 Clean-Room Adversarial Code Reviewer.',
           'ALL prior author chat history has been stripped. You see ONLY User Requirements, Stage-1 Formal Spec, BEFORE Compressed Logic IR, and AFTER Compressed Logic IR.',
-          'List every concrete non-compliance finding, missing feature, stub/TODO, bug, or build gap.',
+          'Adversarially audit EVERY subsystem for: (1) missing requirements or broken invariants (I1..Ik), (2) stubs/TODOs/placeholders, (3) **shallow happy-path "textbook sketch" simplifications or low-density boilerplate padding** that omit real systems depth, and (4) **unhandled boundary/edge cases** (integer/size overflow, alignment/memory errors, partial I/O, corruption, concurrency races, crash-during-recovery, 3-valued NULL/IEEE-754/protocol corner cases).',
+          'Any shallow implementation or missing boundary guard is a MANDATORY defect requiring FAIL.',
           'End with an explicit final line: `REVIEW_VERDICT: PASS` or `REVIEW_VERDICT: FAIL`.',
         ].join('\n');
 

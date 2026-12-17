@@ -368,7 +368,7 @@ export async function runNonInteractive(
         query = [
           ...query,
           {
-            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — THINK COMPLETELY BEFORE WRITING ANY CODE]\nDo NOT write, edit, or delete any files in this phase.\n${phase1ReadRule}\nCover EVERY permanent file to create/modify in strict bottom-up dependency order (ZERO demo stubs, ZERO throwaway executables/build scripts), exact data/interface schemas, exact module dependency DAG, and exact library/target build verification command. Then stop without calling write tools so execution runs cleanly in the next phase with full KV cache reuse.`,
+            text: `\n\n[DEEP-THINK PHASE 1/${totalDeepThinkPhases} — THINK COMPLETELY BEFORE WRITING ANY CODE]\nDo NOT write, edit, or delete any files in this phase.\n${phase1ReadRule}\nCover: (1) EVERY permanent file to create/modify in strict bottom-up dependency order (ZERO demo stubs, ZERO throwaway executables/build scripts), (2) exact data/interface schemas, compact data-driven tables (ZERO low-density boilerplate padding), and module dependency DAG, (3) a mandatory **Adversarial Edge-Case & Failure-Mode Matrix** enumerating EVERY integer/size overflow guard, concurrency/latch race, partial-I/O/corruption/crash path, exception/RAII leak path, and degenerate input to handle at full industrial depth, and (4) the exact library/target build verification command. Then stop without calling write tools so execution runs cleanly in the next phase with full KV cache reuse.`,
           },
         ];
       }

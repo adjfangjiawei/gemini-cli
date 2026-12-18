@@ -171,6 +171,32 @@ export class LoggingContentGenerator implements ContentGenerator {
   }
 
   private apiCallSeq = 0;
+  private apiCallSeqSyncedDir = '';
+
+  private _nextApiCallSeq(): number {
+    const dumpDir = process.env['GEMINI_DUMP_API_DIR']?.trim() ?? '';
+    if (dumpDir && dumpDir !== this.apiCallSeqSyncedDir) {
+      this.apiCallSeqSyncedDir = dumpDir;
+      try {
+        if (fs.existsSync(dumpDir)) {
+          let maxExisting = 0;
+          for (const name of fs.readdirSync(dumpDir)) {
+            const m = /^call-(\d+)-/.exec(name);
+            if (m) {
+              const n = Number(m[1]);
+              if (Number.isFinite(n) && n > maxExisting) maxExisting = n;
+            }
+          }
+          if (maxExisting > this.apiCallSeq) {
+            this.apiCallSeq = maxExisting;
+          }
+        }
+      } catch {
+        // non-fatal scan failure
+      }
+    }
+    return ++this.apiCallSeq;
+  }
 
   private _extractSystemInstructionText(sysInstr: unknown): string {
     if (typeof sysInstr === 'string') return sysInstr;
@@ -616,7 +642,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         spanMetadata.input = req.contents;
 
         const startTime = Date.now();
-        const callSeq = ++this.apiCallSeq;
+        const callSeq = this._nextApiCallSeq();
         const contents: Content[] = toContents(req.contents);
         const serverDetails = this._getEndpointUrl(req, 'generateContent');
         this._dumpApiRequest(callSeq, 'sync', req, userPromptId, role);
@@ -731,7 +757,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         spanMetadata.input = req.contents;
 
         const startTime = Date.now();
-        const callSeq = ++this.apiCallSeq;
+        const callSeq = this._nextApiCallSeq();
         const serverDetails = this._getEndpointUrl(
           req,
           'generateContentStream',

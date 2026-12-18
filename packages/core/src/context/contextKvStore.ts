@@ -478,6 +478,8 @@ export function isSyntheticInternalUserMessage(text: string): boolean {
     t.startsWith('[DEEP-THINK') ||
     t.startsWith('[EXECUTION PHASE') ||
     t.startsWith('[STREAM DROP RECOVERY') ||
+    t.startsWith('[STREAM DROP CONTINUATION') ||
+    t.startsWith('[STREAM DROP ') ||
     t.startsWith('<deterministic_kv_epoch_checkpoint') ||
     t.startsWith('<preloaded_context>') ||
     t.startsWith('[Previous milestone build succeeded') ||

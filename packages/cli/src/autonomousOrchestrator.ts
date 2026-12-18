@@ -2247,12 +2247,12 @@ export async function runAutonomousPipeline(
     let pendingToolResponseParts: Part[] = [];
     const EPOCH_MAX_MILESTONES = Math.max(
       2,
-      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '20') || 20,
+      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '8') || 8,
     );
     const EPOCH_PROMPT_TOKEN_THRESHOLD = Math.max(
       250_000,
-      Number(process.env['GEMINI_EPOCH_PROMPT_TOKEN_THRESHOLD'] || '650000') ||
-        650_000,
+      Number(process.env['GEMINI_EPOCH_PROMPT_TOKEN_THRESHOLD'] || '450000') ||
+        450_000,
     );
     const EPOCH_IR_MAX_BYTES = Math.max(
       80_000,

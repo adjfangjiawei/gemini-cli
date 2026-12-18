@@ -70,6 +70,9 @@ interface RunNonInteractiveParams {
   resumedSessionData?: ResumedSessionData;
   externalAbortSignal?: AbortSignal;
   deepThinkPhasesOverride?: number;
+  prependParts?: Part[];
+  canEarlyExitOnCleanTools?: () => Promise<boolean>;
+  onEarlyExitToolResponses?: (parts: Part[]) => void;
 }
 
 /**
@@ -98,6 +101,9 @@ export async function runNonInteractive(
     resumedSessionData,
     externalAbortSignal,
     deepThinkPhasesOverride,
+    prependParts,
+    canEarlyExitOnCleanTools,
+    onEarlyExitToolResponses,
   } = params;
   const isEmbeddedOrchestratorCall = Boolean(externalAbortSignal);
 
@@ -421,6 +427,10 @@ export async function runNonInteractive(
         ];
       }
 
+      if (prependParts && prependParts.length > 0) {
+        query = [...prependParts, ...query];
+      }
+
       let currentMessages: Content[] = [{ role: 'user', parts: query }];
 
       let turnCount = 0;
@@ -429,6 +439,7 @@ export async function runNonInteractive(
       let streamDropRecoveries = 0;
       const MAX_STREAM_DROP_RECOVERIES = 8;
       const flushedAcrossRecoveries: string[] = [];
+      let hadMutationToolInPass = false;
       let partialDeepThinkText = '';
       let queryCommittedInPass = false;
       let invalidStreamError: string | undefined;
@@ -912,6 +923,108 @@ export async function runNonInteractive(
             );
           }
 
+          for (const tc of completedToolCalls) {
+            if (
+              tc.request.name === 'replace' ||
+              tc.request.name === 'write_file' ||
+              (tc.request.name === 'batch_ops' &&
+                Array.isArray(
+                  (tc.request.args as Record<string, unknown> | undefined)?.[
+                    'writes'
+                  ],
+                ) &&
+                (
+                  (tc.request.args as Record<string, unknown>)[
+                    'writes'
+                  ] as unknown[]
+                ).length > 0)
+            ) {
+              hadMutationToolInPass = true;
+            }
+          }
+
+          // Zero-Waste Clean-Build Early Exit Gate:
+          // When in Execution phase, files have been materialized/fixed, ALL executed
+          // build/verification commands exited 0 cleanly with zero errors, and the caller's
+          // deterministic completion gate confirms all target files & build artifacts exist,
+          // return immediately and hand toolResponseParts to the caller so the NEXT pass on
+          // the same Epoch fuses them into its user turn (100% valid Gemini protocol & 100%
+          // KV prefix cache continuity, eliminating a wasted 200K-500K-token summary call!).
+          if (
+            inExecutionPhase &&
+            canEarlyExitOnCleanTools &&
+            onEarlyExitToolResponses &&
+            !streamMat.hasUnclosedBlock &&
+            streamMat.rejected.length === 0 &&
+            (flushedAcrossRecoveries.length > 0 || hadMutationToolInPass) &&
+            completedToolCalls.length > 0 &&
+            toolResponseParts.length > 0
+          ) {
+            let sawCleanBuildCmd = false;
+            let anyToolError = false;
+            for (const tc of completedToolCalls) {
+              if (tc.status === 'error' || tc.response.error) {
+                anyToolError = true;
+                break;
+              }
+              const partsText = (tc.response.responseParts ?? [])
+                .map((p) => {
+                  const r = p.functionResponse?.response as
+                    | Record<string, unknown>
+                    | undefined;
+                  return typeof r?.['output'] === 'string'
+                    ? r['output']
+                    : typeof r?.['result'] === 'string'
+                      ? r['result']
+                      : '';
+                })
+                .join('\n');
+              if (tc.request.name === 'batch_ops') {
+                const cmdMatches = [
+                  ...partsText.matchAll(
+                    /=== CMD \[\d+\/\d+\] \(exit=([^,)]+),([^)]*)\):/g,
+                  ),
+                ];
+                if (cmdMatches.length > 0) {
+                  const allZero = cmdMatches.every(
+                    (m) => m[1].trim() === '0' && !m[2].includes('TIMED_OUT'),
+                  );
+                  if (allZero) {
+                    sawCleanBuildCmd = true;
+                  } else {
+                    anyToolError = true;
+                    break;
+                  }
+                }
+              } else if (tc.request.name === 'run_shell_command') {
+                if (
+                  /Exit Code:\s*[1-9-]/i.test(partsText) ||
+                  /TIMED_OUT/i.test(partsText)
+                ) {
+                  anyToolError = true;
+                  break;
+                }
+                sawCleanBuildCmd = true;
+              }
+            }
+
+            if (sawCleanBuildCmd && !anyToolError) {
+              let gateOk = false;
+              try {
+                gateOk = await canEarlyExitOnCleanTools();
+              } catch {
+                gateOk = false;
+              }
+              if (gateOk) {
+                onEarlyExitToolResponses(toolResponseParts);
+                process.stderr.write(
+                  `[ZeroWasteGate] Clean build & target verification passed (exit=0, ${flushedAcrossRecoveries.length} streamed file(s)) -> skipping redundant trailing summary API call (KV prefix preserved for next pass).\n`,
+                );
+                return;
+              }
+            }
+          }
+
           // Anti-Short-Call Structural Guard:
           // 1. In Deep-Think Phase 1, after 1 read/lookup batch, force immediate blueprint output.
           // 2. Across any phase, detect consecutive tiny trickle tool turns and inject a hard intervention.
@@ -975,7 +1088,7 @@ export async function runNonInteractive(
                 role: 'user',
                 parts: [
                   {
-                    text: `[EXECUTION PHASE — EXPANDED PER-FILE BLUEPRINT LOCKED (ZERO COMPRESSION, PACED 1–2 FILES/TURN)]\nYour expanded per-file production blueprint above is approved and locked. Implement **100% of EVERY planned mechanism, data structure, fast/slow path, lifecycle/reclamation policy, concurrency protocol, diagnostic hook, and boundary guard**—STRICTLY FORBIDDEN from silently simplifying, summarizing away, or compressing the locked design back into a minimal demo while coding!\n1. **PACED HIGH-DEPTH STREAMING EMISSION (AT MOST 1–2 PRIMARY FILES PER TURN — NEVER RUSH OR DUMP TOO MANY FILES AT ONCE!):**\n   - Do NOT cram 3+ heavy implementation files into one generation turn (that causes shallow demo compression and gateway timeouts!).\n   - Emit **AT MOST 1–2 primary source files in this turn** (e.g., 1 single complex file, or 1 paired interface + implementation, plus any tiny build-registration update if needed) using exact plain-text fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim uncompressed production file implementing 100% of the expanded locked blueprint (ZERO stubs/TODOs, ZERO silent simplification)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\n   - NEVER stuff large files into \`batch_ops({ writes: [...] })\` JSON! Our CLI flushes every \`<<<WRITE_FILE>>>\` block LIVE to disk during streaming and immediately resumes you on the SAME warm KV-cached session if additional files remain for this unit.\n2. **CONSOLIDATED REAL BUILD GATE:** Once ALL files for this unit are on disk, run ALL build and verification commands together in ONE \`batch_ops({ commands: [...] })\` call. If real build output reveals ANY errors, NEVER debug them 1 tiny command per turn—batch ALL diagnostic reads, ALL surgical fixes (prefer targeted \`replace\` edits for localized compiler fixes; use \`<<<WRITE_FILE>>>\` only when rewriting a full file), and ALL re-verification commands into **ONE consolidated turn** until 100% green.\n3. Deliver your final evidence-backed full-context review report.`,
+                    text: `[EXECUTION PHASE — EXPANDED PER-FILE BLUEPRINT LOCKED (ZERO COMPRESSION, PACED 1–2 FILES/TURN)]\nYour expanded per-file production blueprint above is approved and locked. Implement **100% of EVERY planned mechanism, data structure, fast/slow path, lifecycle/reclamation policy, concurrency protocol, diagnostic hook, and boundary guard**—STRICTLY FORBIDDEN from silently simplifying, summarizing away, or compressing the locked design back into a minimal demo while coding!\n1. **PACED HIGH-DEPTH STREAMING EMISSION (AT MOST 1–2 PRIMARY FILES PER TURN — NEVER RUSH OR DUMP TOO MANY FILES AT ONCE!):**\n   - Do NOT cram 3+ heavy implementation files into one generation turn (that causes shallow demo compression and gateway timeouts!).\n   - Emit **AT MOST 1–2 primary source files in this turn** (e.g., 1 single complex file, or 1 paired interface + implementation, plus any tiny build-registration update if needed) using exact plain-text fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim uncompressed production file implementing 100% of the expanded locked blueprint (ZERO stubs/TODOs, ZERO silent simplification)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\n   - NEVER stuff large files into \`batch_ops({ writes: [...] })\` JSON! Our CLI flushes every \`<<<WRITE_FILE>>>\` block LIVE to disk during streaming and immediately resumes you on the SAME warm KV-cached session if additional files remain for this unit.\n2. **CONSOLIDATED REAL BUILD & CLEANLINESS GATE (ONE SINGLE CALL!):** Once ALL files for this unit are on disk, chain ALL build compilation AND static cleanliness checks (e.g., build + zero-TODO check) into **ONE single \`batch_ops({ commands: [...] })\` call**—NEVER waste a separate follow-up turn just to run a tiny grep or build re-check! If real build output reveals ANY errors, NEVER debug them 1 tiny command per turn—batch ALL diagnostic reads, ALL surgical fixes (prefer targeted \`replace\` edits for localized compiler fixes; use \`<<<WRITE_FILE>>>\` only when rewriting a full file), and ALL re-verification commands into **ONE consolidated turn** until 100% green.\n3. Once your consolidated build & check command exits 0 cleanly, the unit is complete.`,
                   },
                 ],
               },

@@ -350,3 +350,8 @@ export {
   type MaterializedFileInfo,
   type StreamingMaterializeResult,
 } from './utils/streamingFileMaterializer.js';
+export {
+  kvPutBatch,
+  syncHistoryToKvStore,
+  resetKvSyncWatermark,
+} from './context/contextKvStore.js';

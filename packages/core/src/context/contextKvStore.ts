@@ -59,6 +59,8 @@ export interface KvIndexEntry {
 export interface KvIndexFile {
   version: 1;
   updatedAt: string;
+  epochSeq?: number;
+  lastFirstTurnHash?: string;
   entries: Record<string, KvIndexEntry>;
 }
 
@@ -70,8 +72,20 @@ const CMD_BLOCK_RE =
 
 const HEX_TABLE_LINE_RE = /^(?:0x[0-9a-fA-F]+[uUlL]*\s*,\s*){4,}/;
 
-// Per-rootDir incremental sync watermark so per-turn archiving costs <5ms
-const syncedTurnCountByDir = new Map<string, number>();
+// Per-rootDir epoch-aware incremental sync watermark so per-turn archiving costs <5ms
+// AND automatically resets cleanly whenever client.resetChat() starts a new Epoch.
+const syncStateByDir = new Map<
+  string,
+  { epochSeq: number; syncedLen: number; firstTurnHash: string }
+>();
+
+export function resetKvSyncWatermark(rootDir?: string): void {
+  if (!rootDir) {
+    syncStateByDir.clear();
+    return;
+  }
+  syncStateByDir.delete(path.resolve(rootDir));
+}
 
 export function isContextKvEnabled(): boolean {
   return process.env['GEMINI_DISABLE_CONTEXT_KV'] !== '1';
@@ -238,11 +252,44 @@ export function loadKvIndex(rootDir: string): KvIndexFile {
 }
 
 export function saveKvIndex(rootDir: string, index: KvIndexFile): void {
-  const { indexPath } = ensureStoreDirs(rootDir);
+  const { kvDir, indexPath } = ensureStoreDirs(rootDir);
   index.updatedAt = new Date().toISOString();
+  // Compact 1-line-per-entry JSON to minimize disk & token overhead when inspected
+  const entryLines = Object.entries(index.entries).map(
+    ([k, v]) => `    ${JSON.stringify(k)}:${JSON.stringify(v)}`,
+  );
+  const compactJson =
+    `{"version":${index.version},"updatedAt":${JSON.stringify(index.updatedAt)}` +
+    (index.epochSeq !== undefined ? `,"epochSeq":${index.epochSeq}` : '') +
+    (index.lastFirstTurnHash
+      ? `,"lastFirstTurnHash":${JSON.stringify(index.lastFirstTurnHash)}`
+      : '') +
+    `,"entries":{\n${entryLines.join(',\n')}\n}}\n`;
   const tmpPath = `${indexPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(index, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, compactJson, 'utf8');
   fs.renameSync(tmpPath, indexPath);
+
+  // Also emit an ultra-dense 1-line-per-key AI-native catalog at INDEX.md
+  try {
+    const primary = Object.values(index.entries)
+      .filter((e) => !e.aliasOf)
+      .sort((a, b) => (a.updatedAt || '').localeCompare(b.updatedAt || ''));
+    const denseLines = [
+      `# KV Catalog (${primary.length} primary / ${Object.keys(index.entries).length} total keys, epoch=${index.epochSeq ?? 1})`,
+      ...primary.map((e) => {
+        const syms = e.symbols?.length ? ` syms=${e.symbols.slice(0, 5).join(',')}` : '';
+        const sum = e.summary ? ` | ${e.summary.slice(0, 90)}` : '';
+        return `${e.key} [${e.kind} ${e.lines}L/${(e.bytes / 1024).toFixed(1)}K${syms}]${sum}`;
+      }),
+      '',
+    ];
+    const mdPath = path.join(kvDir, 'INDEX.md');
+    const mdTmp = `${mdPath}.tmp.${process.pid}`;
+    fs.writeFileSync(mdTmp, denseLines.join('\n'), 'utf8');
+    fs.renameSync(mdTmp, mdPath);
+  } catch {
+    // non-fatal dense mirror write
+  }
 }
 
 export function kvPutInIndex(
@@ -315,6 +362,9 @@ export function kvPutBatch(
     );
   }
   saveKvIndex(rootDir, index);
+  if (items.some((it) => it.tags?.includes('user-directive'))) {
+    syncUserDirectivesLedgerFile(path.resolve(rootDir), index);
+  }
   return written;
 }
 
@@ -429,6 +479,11 @@ export function isSyntheticInternalUserMessage(text: string): boolean {
     t.startsWith('[EXECUTION PHASE') ||
     t.startsWith('[STREAM DROP RECOVERY') ||
     t.startsWith('<deterministic_kv_epoch_checkpoint') ||
+    t.startsWith('<preloaded_context>') ||
+    t.startsWith('[Previous milestone build succeeded') ||
+    t.includes('# ACTIVE MILESTONE (') ||
+    t.includes('## MANDATORY AUTHOR EXECUTION RULES') ||
+    t.includes('Previous milestone(s) in this Epoch completed cleanly') ||
     t.includes('This is the Gemini CLI') ||
     (t.startsWith('<environment_context>') && !t.includes('<preloaded_context>')) ||
     t.startsWith('I am currently working in')
@@ -452,17 +507,22 @@ function syncUserDirectivesLedgerFile(
     const sections: string[] = [
       '# Pinned User Conversation & Directives Ledger (Zero-Amnesia)',
       '',
-      '> Automatically archived verbatim from every user message in this workspace. Permanently pinned across >1M KV virtual memory epochs and never summarized or discarded.',
+      '> Automatically archived verbatim from every genuine user message & steering directive in this workspace. Permanently pinned across >1M KV virtual memory epochs and never summarized or discarded.',
       '',
     ];
+    let keptCount = 0;
     for (const e of userEntries) {
       const blobAbs = path.join(kvDir, e.blob);
       if (!fs.existsSync(blobAbs)) continue;
       const body = fs.readFileSync(blobAbs, 'utf8').trim();
+      // Self-heal: exclude any legacy orchestrator-generated milestone prompts
+      if (isSyntheticInternalUserMessage(body)) continue;
       sections.push(`## Turn ${e.turn} (\`${e.key}\`, ${e.updatedAt})`);
       sections.push(body);
       sections.push('');
+      keptCount++;
     }
+    if (keptCount === 0) return;
     const ledgerPath = path.join(absRoot, '.gemini', 'USER_DIRECTIVES.md');
     fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
     const tmp = `${ledgerPath}.tmp.${process.pid}`;
@@ -485,21 +545,60 @@ export function syncHistoryToKvStore(
     return { archivedCount: 0, totalKeys: 0 };
   }
   const absRoot = path.resolve(rootDir);
-  const prevSynced = forceFullScan ? 0 : (syncedTurnCountByDir.get(absRoot) ?? 0);
-  if (!forceFullScan && prevSynced >= history.length) {
+  const firstTurnHash = sha256Hex(JSON.stringify(history[0] ?? null)).slice(0, 16);
+  const prevState = syncStateByDir.get(absRoot);
+  const epochChangedInMemory =
+    Boolean(prevState) &&
+    (history.length < prevState!.syncedLen ||
+      firstTurnHash !== prevState!.firstTurnHash);
+
+  if (
+    !forceFullScan &&
+    prevState &&
+    !epochChangedInMemory &&
+    prevState.syncedLen >= history.length
+  ) {
     return { archivedCount: 0, totalKeys: 0 };
   }
 
   try {
     const index = loadKvIndex(absRoot);
+    let epochSeq = prevState?.epochSeq ?? index.epochSeq ?? 1;
+    let startIdx = 0;
+
+    if (epochChangedInMemory) {
+      epochSeq = Math.max(epochSeq, index.epochSeq ?? 1) + 1;
+      index.epochSeq = epochSeq;
+      index.lastFirstTurnHash = firstTurnHash;
+      startIdx = 0;
+    } else if (!prevState) {
+      // Cold process start / resume: if firstTurnHash changed vs persisted index, advance epochSeq
+      if (
+        index.lastFirstTurnHash &&
+        index.lastFirstTurnHash !== firstTurnHash
+      ) {
+        epochSeq = (index.epochSeq ?? 1) + 1;
+      } else if (!index.epochSeq && Object.keys(index.entries).length > 0) {
+        epochSeq = 2;
+      }
+      index.epochSeq = epochSeq;
+      index.lastFirstTurnHash = firstTurnHash;
+      startIdx = 0;
+    } else {
+      startIdx = forceFullScan
+        ? 0
+        : Math.max(0, Math.min(prevState.syncedLen, history.length));
+    }
+
+    const turnTag = (i: number) => `e${epochSeq}t${i}`;
     let archivedCount = 0;
-    const startIdx = Math.max(0, Math.min(prevSynced, history.length));
 
     for (let i = startIdx; i < history.length; i++) {
       const turn = history[i];
       if (!turn.parts || turn.parts.length === 0) continue;
+      const tTag = turnTag(i);
 
-      // 1. ALL human user messages & Turn-0 specs — ZERO minimum length threshold!
+      // 1. ALL genuine human user messages & Turn-0 specs — ZERO minimum length threshold!
       // Even a 5-character user constraint ("不要写demo", "禁短调用") MUST be archived
       // verbatim and pinned so the agent NEVER forgets any conversational directive.
       if (
@@ -511,8 +610,8 @@ export function syncHistoryToKvStore(
           .join('\n')
           .trim();
         if (text.length > 0 && !isSyntheticInternalUserMessage(text)) {
-          const isSpec = i <= 2 || text.includes('<preloaded_context>');
-          const key = isSpec ? `spec:turn${i}` : `user:t${i}`;
+          const isSpec = i <= 2;
+          const key = isSpec ? `spec:${tTag}` : `user:${tTag}`;
           if (!index.entries[key]) {
             kvPutInIndex(absRoot, index, key, text, {
               kind: 'spec',
@@ -537,7 +636,7 @@ export function syncHistoryToKvStore(
           ? modelText.replace(STREAMED_WRITE_BLOCK_RE, '').trim()
           : modelText;
         if (nonWriteText.length >= 160) {
-          const key = `plan:t${i}`;
+          const key = `plan:${tTag}`;
           if (!index.entries[key]) {
             kvPutInIndex(absRoot, index, key, nonWriteText, {
               kind: 'plan',
@@ -560,7 +659,7 @@ export function syncHistoryToKvStore(
             if (!openFp || openFp !== closeFp) continue;
             const body = wm[2].replace(/\r?\n$/, '');
             if (body.length === 0 || body.startsWith('[KV_')) continue;
-            const key = `write:${openFp}@t${i}`;
+            const key = `write:${openFp}@${tTag}`;
             if (!index.entries[key]) {
               kvPutInIndex(absRoot, index, key, body, {
                 kind: 'write',
@@ -586,7 +685,7 @@ export function syncHistoryToKvStore(
             const content =
               typeof args['content'] === 'string' ? args['content'] : '';
             if (fp && content.length > 0 && !content.startsWith('[KV_')) {
-              const key = `write:${fp}@t${i}`;
+              const key = `write:${fp}@${tTag}`;
               if (!index.entries[key]) {
                 kvPutInIndex(absRoot, index, key, content, {
                   kind: 'write',
@@ -609,7 +708,7 @@ export function syncHistoryToKvStore(
               const content =
                 typeof obj['content'] === 'string' ? obj['content'] : '';
               if (fp && content.length > 0 && !content.startsWith('[KV_')) {
-                const key = `write:${fp}@t${i}`;
+                const key = `write:${fp}@${tTag}`;
                 if (!index.entries[key]) {
                   kvPutInIndex(absRoot, index, key, content, {
                     kind: 'write',
@@ -645,7 +744,7 @@ export function syncHistoryToKvStore(
             const rel = normalizeRelKeyPath(m[1]);
             const body = m[2];
             if (body.length < 200) continue;
-            const key = `file:${rel}@t${i}`;
+            const key = `file:${rel}@${tTag}`;
             if (!index.entries[key]) {
               kvPutInIndex(absRoot, index, key, body, {
                 kind: 'file',
@@ -671,7 +770,7 @@ export function syncHistoryToKvStore(
             const dur = m[3];
             const cmd = m[4].trim();
             const body = m[5];
-            const key = `cmd:t${i}:${cmdSeq}`;
+            const key = `cmd:${tTag}:${cmdSeq}`;
             if (!index.entries[key]) {
               kvPutInIndex(absRoot, index, key, `${cmd}\n---\n${body}`, {
                 kind: 'cmd',
@@ -687,7 +786,7 @@ export function syncHistoryToKvStore(
 
         // 3c. Standalone run_shell_command
         if (toolName === 'run_shell_command') {
-          const key = `cmd:t${i}:p${j}`;
+          const key = `cmd:${tTag}:p${j}`;
           if (!index.entries[key]) {
             const firstLine = txt.split(/\r?\n/)[0]?.slice(0, 120) || '';
             kvPutInIndex(absRoot, index, key, txt, {
@@ -703,7 +802,7 @@ export function syncHistoryToKvStore(
 
         // 3d. Other large tool outputs (repo_map, code_logic_ir, grep, etc.)
         if (!extractedAny && txt.length >= 1200) {
-          const key = `tool:t${i}:${toolName}:${j}`;
+          const key = `tool:${tTag}:${toolName}:${j}`;
           if (!index.entries[key]) {
             kvPutInIndex(absRoot, index, key, txt, {
               kind: 'tool',
@@ -717,11 +816,15 @@ export function syncHistoryToKvStore(
       }
     }
 
-    if (archivedCount > 0) {
+    if (archivedCount > 0 || epochChangedInMemory) {
       saveKvIndex(absRoot, index);
       syncUserDirectivesLedgerFile(absRoot, index);
     }
-    syncedTurnCountByDir.set(absRoot, history.length);
+    syncStateByDir.set(absRoot, {
+      epochSeq,
+      syncedLen: history.length,
+      firstTurnHash,
+    });
     return { archivedCount, totalKeys: Object.keys(index.entries).length };
   } catch {
     return { archivedCount: 0, totalKeys: 0 };

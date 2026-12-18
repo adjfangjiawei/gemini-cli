@@ -13,6 +13,8 @@ import { glob } from 'glob';
 import { ThinkingLevel, type Content, type Part } from '@google/genai';
 import {
   LlmRole,
+  kvPutBatch,
+  resetKvSyncWatermark,
   type Config,
   type ResumedSessionData,
 } from '@google/gemini-cli-core';
@@ -664,9 +666,13 @@ async function syncDenseLogicCache(opts: {
 
   const denseSysPrompt = [
     'You are an AI-Native Ultra-Dense Lossless Logic Compiler.',
-    'Convert each input source file into a MINIMAL-BPE-TOKEN, 100% LOSSLESS logic representation for AI-only consumption.',
-    'Preserve EVERY branch condition, boundary threshold, macro guard (#ifdef), error code, lock/concurrency rule, state mutation, and exact symbol/API signature.',
-    'Fold repetitive loops, switch ladders, glue wrappers, and boilerplate into compact declarative rule tables with `@Lstart-Lend` line anchors.',
+    'Convert each input source file into an ULTRA-COMPACT, MINIMAL-BPE-TOKEN, 100% LOSSLESS logic representation for AI-only consumption.',
+    '**HARD DENSITY TARGET**: Target **5x–8x compression** (~12%–22% of raw bytes for implementation files; ~20%–32% for header/interface files). NEVER echo raw code, comments, whitespace, trivial getters/setters/one-line accessors, parameter names where types suffice, or redundant per-line `@L` tags!',
+    'Format each file in ultra-terse telegraphic notation:',
+    '- `DEPS:` single compact line of non-trivial project dependencies (omit standard library unless critical).',
+    '- `TYPES:` `Name{field:T,...}` and collapse all trivial accessors/delegators into one line (`ACCESS: a,b,c`).',
+    '- `API:` compact public signatures (`fn(T1,T2)->R`) omitting boilerplate qualifiers unless semantically critical (`noexcept`, `virtual`, `consteval`).',
+    '- `LOGIC:` core algorithms, state machines, memory/layout invariants, lock ordering/atomics, overflow/bounds/error codes, and adversarial edge cases—folded into terse rules and compact tables (only anchor major blocks with `@Lstart-Lend`, NOT every field/method!).',
     'Wrap EACH file strictly in:\n<<<DENSE_FILE: <relPath> >>>\n...\n<<<END_DENSE_FILE: <relPath> >>>',
   ].join('\n');
 
@@ -702,7 +708,17 @@ async function syncDenseLogicCache(opts: {
         const body = m[2].trim();
         const meta = byRel.get(rel);
         if (meta && body.length > 0) {
-          await fs.writeFile(path.join(cacheDir, `${meta.sha}.md`), body, 'utf8');
+          const irBytes = Buffer.byteLength(body, 'utf8');
+          // Density bloat guard: if LLM produced >65% of raw bytes on a >=2KB file,
+          // prefer whichever of LLM-IR vs deterministic-IR is more compact.
+          let finalBody = body;
+          if (meta.bytes >= 2048 && irBytes > Math.floor(meta.bytes * 0.65)) {
+            const det = deterministicCompressFile(meta.rel, meta.raw);
+            if (Buffer.byteLength(det, 'utf8') < irBytes) {
+              finalBody = det;
+            }
+          }
+          await fs.writeFile(path.join(cacheDir, `${meta.sha}.md`), finalBody, 'utf8');
           compiledNow++;
         }
       }
@@ -937,59 +953,166 @@ async function buildCompressedWorkspaceSnapshot(
   rootDir: string,
   label: string,
   maxBytes = 1_600_000,
+  priorityHints?: string[],
 ): Promise<{ text: string; fileCount: number; totalLines: number }> {
   const files = await listWorkspaceSourceFiles(rootDir);
   const cacheDir = path.join(rootDir, '.gemini', 'dense-nl-cache');
-  const blocks: string[] = [];
+
+  interface LoadedIrFile {
+    rel: string;
+    lines: number;
+    rawBytes: number;
+    mtimeMs: number;
+    ir: string;
+    irBytes: number;
+    l0Line: string;
+    l0Bytes: number;
+    priority: number;
+  }
+
+  const normalizedHints = (priorityHints ?? [])
+    .map((h) => h.trim().toLowerCase().replaceAll('\\', '/'))
+    .filter((h) => h.length >= 2);
+  const hintDirs = new Set(
+    normalizedHints
+      .filter((h) => h.includes('/'))
+      .map((h) => path.posix.dirname(h)),
+  );
+
+  const loaded: LoadedIrFile[] = [];
   let totalRawBytes = 0;
-  let totalIrBytes = 0;
   let totalLines = 0;
 
   for (const rel of files) {
     const abs = path.join(rootDir, rel);
     let raw: string;
+    let mtimeMs = 0;
     try {
       raw = await fs.readFile(abs, 'utf8');
+      mtimeMs = fsSync.statSync(abs).mtimeMs;
     } catch {
       continue;
     }
     if (raw.includes('\0')) continue;
-    totalRawBytes += Buffer.byteLength(raw, 'utf8');
-    totalLines += raw.split(/\r?\n/).length;
+    const rawBytes = Buffer.byteLength(raw, 'utf8');
+    const lines = raw.split(/\r?\n/).length;
+    totalRawBytes += rawBytes;
+    totalLines += lines;
 
     const sha = sha256(raw);
     const cachedPath = path.join(cacheDir, `${sha}.md`);
     let ir: string;
     if (fsSync.existsSync(cachedPath)) {
-      ir = `@${rel}(cached-dense-ir)\n${(await fs.readFile(cachedPath, 'utf8')).trim()}`;
+      ir = `@${rel}(L1-ir)\n${(await fs.readFile(cachedPath, 'utf8')).trim()}`;
     } else {
       ir = deterministicCompressFile(rel, raw);
     }
 
-    const irBytes = Buffer.byteLength(ir, 'utf8');
-    if (totalIrBytes + irBytes > maxBytes) {
-      const syms = raw
-        .split(/\r?\n/)
-        .filter((l) =>
-          /^\s*(?:class|struct|enum|namespace|fn|func|def|export|template|interface|type)\s+/.test(
-            l,
-          ),
-        )
-        .slice(0, 15)
-        .map((l) => l.trim().slice(0, 100));
-      const compact = `@${rel}(${raw.split(/\r?\n/).length}L, L0-symbols): ${syms.join(' ; ')}`;
-      blocks.push(compact);
-      totalIrBytes += Buffer.byteLength(compact, 'utf8');
-    } else {
-      blocks.push(ir);
-      totalIrBytes += irBytes;
+    const syms = raw
+      .split(/\r?\n/)
+      .filter((l) =>
+        /^\s*(?:class|struct|enum(?:\s+class)?|namespace|fn|func|def|export|interface|type)\s+/.test(
+          l,
+        ),
+      )
+      .slice(0, 10)
+      .map((l) => l.trim().replace(/\s*\{.*$/, '').slice(0, 72));
+    const l0Line = `@${rel}(${lines}L, L0-idx, KV:write:${rel}@latest): ${syms.join(' ; ') || '(build/config)'}`;
+
+    const relLow = rel.toLowerCase();
+    const baseLow = path.posix.basename(relLow);
+    const dirLow = path.posix.dirname(relLow);
+    let priority = 0;
+    if (
+      baseLow === 'cmakelists.txt' ||
+      baseLow === 'cargo.toml' ||
+      baseLow === 'package.json' ||
+      baseLow === 'go.mod' ||
+      baseLow === 'makefile'
+    ) {
+      priority += 1000;
+    }
+    if (
+      normalizedHints.some(
+        (h) => relLow.includes(h) || baseLow === h || h.endsWith(`/${baseLow}`),
+      )
+    ) {
+      priority += 2000;
+    } else if (hintDirs.has(dirLow)) {
+      priority += 600;
+    }
+    if (
+      relLow.endsWith('.h') ||
+      relLow.endsWith('.hpp') ||
+      relLow.endsWith('.d.ts') ||
+      relLow.endsWith('.pyi')
+    ) {
+      priority += 250;
+    }
+
+    loaded.push({
+      rel,
+      lines,
+      rawBytes,
+      mtimeMs,
+      ir,
+      irBytes: Buffer.byteLength(ir, 'utf8'),
+      l0Line,
+      l0Bytes: Buffer.byteLength(l0Line, 'utf8'),
+      priority,
+    });
+  }
+
+  // Decide which files receive full L1 IR vs 1-line L0 symbol index:
+  // Always reserve budget for every file's L0 line first, then allocate remaining
+  // maxBytes to highest-priority (direct deps, build manifests, headers, most recent) files.
+  const totalL0Reserve = loaded.reduce((s, f) => s + f.l0Bytes + 2, 0);
+  const l1Budget = Math.max(0, maxBytes - totalL0Reserve);
+  const ranked = [...loaded].sort(
+    (a, b) => b.priority - a.priority || b.mtimeMs - a.mtimeMs || a.rel.localeCompare(b.rel),
+  );
+  const fullL1Set = new Set<string>();
+  let usedL1 = 0;
+  for (const f of ranked) {
+    const delta = Math.max(0, f.irBytes - f.l0Bytes);
+    if (usedL1 + delta <= l1Budget) {
+      fullL1Set.add(f.rel);
+      usedL1 += delta;
     }
   }
 
-  const header = `# ${label} COMPRESSED LOGIC SNAPSHOT (${files.length} files, ${totalLines} raw LOC, ${(totalRawBytes / 1024).toFixed(1)}KB -> ${(totalIrBytes / 1024).toFixed(1)}KB)\n\n`;
+  // Emit in deterministic lexicographical path order so Turn-1 prefix is clean and stable
+  const l1Blocks: string[] = [];
+  const l0Blocks: string[] = [];
+  let totalIrBytes = 0;
+  for (const f of loaded) {
+    if (fullL1Set.has(f.rel)) {
+      l1Blocks.push(f.ir);
+      totalIrBytes += f.irBytes;
+    } else {
+      l0Blocks.push(f.l0Line);
+      totalIrBytes += f.l0Bytes;
+    }
+  }
+
+  const sections: string[] = [];
+  if (l0Blocks.length > 0) {
+    sections.push(
+      `### L0 Global Symbol Index (${l0Blocks.length} background files — recall full L1/L2 anytime via \`kv_memory\` or \`batch_ops.reads\`)\n` +
+        l0Blocks.join('\n'),
+    );
+  }
+  if (l1Blocks.length > 0) {
+    sections.push(
+      `### L1 High-Density Logic IR (${l1Blocks.length} active/dependency files)\n\n` +
+        l1Blocks.join('\n\n'),
+    );
+  }
+
+  const header = `# ${label} COMPRESSED LOGIC SNAPSHOT (${loaded.length} files: ${l1Blocks.length} L1 + ${l0Blocks.length} L0, ${totalLines} raw LOC, ${(totalRawBytes / 1024).toFixed(1)}KB -> ${(totalIrBytes / 1024).toFixed(1)}KB)\n\n`;
   return {
-    text: header + blocks.join('\n\n'),
-    fileCount: files.length,
+    text: header + sections.join('\n\n'),
+    fileCount: loaded.length,
     totalLines,
   };
 }
@@ -2084,23 +2207,73 @@ export async function runAutonomousPipeline(
       process.env['GEMINI_DEEP_THINK_PHASES'] = '2';
     }
 
+    // Pin genuine verbatim user requirement & steering directives cleanly in KV Store
+    // (keeps .gemini/USER_DIRECTIVES.md 100% pure without internal milestone prompt spam)
+    try {
+      const pinnedItems: Array<{
+        key: string;
+        value: string;
+        kind: 'spec';
+        turn: number;
+        summary: string;
+        tags: string[];
+      }> = [
+        {
+          key: 'spec:user-requirement',
+          value: state.input,
+          kind: 'spec',
+          turn: 0,
+          summary: state.input.slice(0, 140).replace(/\s+/g, ' '),
+          tags: ['pinned', 'requirements', 'user-directive'],
+        },
+      ];
+      state.steeringLog.forEach((msg, i) => {
+        pinnedItems.push({
+          key: `user:steer-${i + 1}`,
+          value: msg,
+          kind: 'spec',
+          turn: i + 1,
+          summary: msg.slice(0, 140).replace(/\s+/g, ' '),
+          tags: ['pinned', 'steering', 'user-directive'],
+        });
+      });
+      kvPutBatch(rootDir, pinnedItems);
+    } catch {
+      // non-fatal KV pin
+    }
+
     let authorSessionInitialized = false;
     let milestonesInCurrentEpoch = 0;
+    let pendingToolResponseParts: Part[] = [];
     const EPOCH_MAX_MILESTONES = Math.max(
       2,
-      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '12') || 12,
+      Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '20') || 20,
     );
-    const EPOCH_PROMPT_TOKEN_THRESHOLD = 550_000;
+    const EPOCH_PROMPT_TOKEN_THRESHOLD = Math.max(
+      250_000,
+      Number(process.env['GEMINI_EPOCH_PROMPT_TOKEN_THRESHOLD'] || '650000') ||
+        650_000,
+    );
+    const EPOCH_IR_MAX_BYTES = Math.max(
+      80_000,
+      Number(process.env['GEMINI_EPOCH_IR_MAX_BYTES'] || '260000') || 260_000,
+    );
 
     const runAuthorPass = async (
       passId: string,
       promptText: string,
-      opts: { forceReset?: boolean; deepThinkPhases?: number } = {},
+      opts: {
+        forceReset?: boolean;
+        deepThinkPhases?: number;
+        canEarlyExitOnCleanTools?: () => Promise<boolean>;
+      } = {},
     ) => {
       const client = config.getGeminiClient();
       const forceReset = Boolean(opts.forceReset);
       if (forceReset || !authorSessionInitialized) {
+        pendingToolResponseParts = [];
         await client.resetChat();
+        resetKvSyncWatermark(rootDir);
         authorSessionInitialized = true;
         milestonesInCurrentEpoch = 0;
       }
@@ -2108,20 +2281,42 @@ export async function runAutonomousPipeline(
         opts.deepThinkPhases !== undefined
           ? opts.deepThinkPhases
           : Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '2');
+      const fusedParts =
+        pendingToolResponseParts.length > 0 ? pendingToolResponseParts : undefined;
+      let nextPendingParts: Part[] = [];
       steer.emit(
         'stage',
-        `[AutoPipeline:author:${passId}] Launching Author Pass (NO_TESTS=1, DeepThink=${effectiveDeepThink}, KV-Prefix=${forceReset ? 'CLEAN_EPOCH' : 'CONTINUOUS'}, KV-Memory=ON)...`,
+        `[AutoPipeline:author:${passId}] Launching Author Pass (NO_TESTS=1, DeepThink=${effectiveDeepThink}, KV-Prefix=${forceReset ? 'CLEAN_EPOCH' : 'CONTINUOUS'}${fusedParts ? '+FUSED_TOOL_RESP' : ''}, KV-Memory=ON)...`,
       );
       process.env['GEMINI_ACTIVE_PASS_ID'] = passId;
       const stepAc = steer.createStepAbortController();
-      await runNonInteractive({
-        config,
-        settings,
-        input: promptText,
-        prompt_id: `${prompt_id}-${passId}`,
-        externalAbortSignal: stepAc.signal,
-        deepThinkPhasesOverride: opts.deepThinkPhases,
-      });
+      try {
+        await runNonInteractive({
+          config,
+          settings,
+          input: promptText,
+          prompt_id: `${prompt_id}-${passId}`,
+          externalAbortSignal: stepAc.signal,
+          deepThinkPhasesOverride: opts.deepThinkPhases,
+          prependParts: fusedParts,
+          canEarlyExitOnCleanTools: opts.canEarlyExitOnCleanTools,
+          onEarlyExitToolResponses: (parts) => {
+            nextPendingParts = parts;
+          },
+        });
+        pendingToolResponseParts = nextPendingParts;
+      } catch (err) {
+        // If pass was interrupted after chat committed the fused tool response, don't replay stale parts
+        const hist = client.getHistory();
+        const lastTurn = hist[hist.length - 1];
+        const lastHasUnansweredCall =
+          lastTurn?.role === 'model' &&
+          Boolean(lastTurn.parts?.some((p) => Boolean(p.functionCall)));
+        if (!lastHasUnansweredCall) {
+          pendingToolResponseParts = [];
+        }
+        throw err;
+      }
     };
 
     const STANDARD_SYSTEM_HEADERS = new Set([
@@ -2138,7 +2333,7 @@ export async function runAutonomousPipeline(
       `3. **PACED HIGH-DEPTH STREAMING WRITES (1–2 PRIMARY FILES/TURN) + SURGICAL FIXES**: NEVER cram too many files into one generation turn and NEVER pack large files into \`batch_ops({ writes: [...] })\` JSON (it stalls SSE server buffering!). Stream **AT MOST 1–2 primary files per turn** when creating new files or doing full rewrites via exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (flushed LIVE to disk during streaming). When fixing localized compile/build errors on an already-written file, use the \`replace\` tool for surgical edits instead of re-streaming the entire file from scratch! Then run the consolidated module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
       `4. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
       `5. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification. Eliminate repetitive low-density boilerplate (e.g., duplicated long switch/if-else lookup ladders or copy-pasted wrappers) using compact data-driven tables, declarative mappings, or macro/template tables.`,
-      `6. **REAL BUILD GATE**: Build/verify this layer's real target(s) with the local toolchain and resolve all errors before finishing this milestone.`,
+      `6. **CONSOLIDATED REAL BUILD & CLEANLINESS GATE (ZERO EXTRA CHECK TURNS)**: Chain this layer's real compilation/build command AND any static cleanliness verification (e.g. zero-TODO check) into **ONE single \`batch_ops({ commands: [...] })\` call**—NEVER emit a separate tiny follow-up turn just to run grep or re-check build! Resolve all errors before finishing this milestone.`,
     ].join('\n');
 
     for (let idx = 0; idx < state.milestones.length; idx++) {
@@ -2184,19 +2379,31 @@ export async function runAutonomousPipeline(
         latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
       }
 
+      const extractPriorityHintsFromMilestone = (body: string): string[] => {
+        const hints = new Set<string>();
+        const pathRe =
+          /`([A-Za-z0-9_./-]+\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|ixx|rs|go|ts|tsx|js|py|lua|cmake|toml))`/g;
+        let hm: RegExpExecArray | null;
+        while ((hm = pathRe.exec(body)) !== null) {
+          hints.add(hm[1].replaceAll('\\', '/').replace(/^\.\//, ''));
+        }
+        return [...hints];
+      };
+
       const buildAuthorPromptForMilestone = async (freshEpoch: boolean): Promise<string> => {
         if (freshEpoch) {
           const curSnap = await buildCompressedWorkspaceSnapshot(
             rootDir,
             `CURRENT_STATE_BEFORE_${ms.id}`,
-            1_600_000,
+            EPOCH_IR_MAX_BYTES,
+            extractPriorityHintsFromMilestone(ms.body),
           );
           return [
             `<preloaded_context>`,
             `## ENVIRONMENT FACTS\n${envFacts}`,
             `## STAGE-1 GLOBAL ARCHITECTURE, FINE-GRAINED TOPOLOGY, CONTRACTS & INVARIANTS (IMMUTABLE)\n${stage1ArchText}`,
             curSnap.fileCount > 0
-              ? `## CURRENT CODEBASE L1 HIGH-DENSITY COMPRESSED REPRESENTATION (${curSnap.fileCount} files, ${curSnap.totalLines} raw LOC — analyze globally here; backtrack to L2 raw source ONLY for files you directly edit/couple against)\n${curSnap.text}`
+              ? `## CURRENT CODEBASE TIERED L1/L0 COMPRESSED REPRESENTATION (${curSnap.fileCount} files, ${curSnap.totalLines} raw LOC — analyze globally here; recall any L0/L1/L2 file losslessly via \`kv_memory\` or \`batch_ops.reads\` ONLY when directly coupling/editing)\n${curSnap.text}`
               : `## CURRENT CODEBASE\n(Empty greenfield workspace)`,
             `</preloaded_context>`,
             ``,
@@ -2212,7 +2419,7 @@ export async function runAutonomousPipeline(
         }
         return [
           `<preloaded_context>`,
-          `Previous milestone(s) in this Epoch completed cleanly and remain live in your active KV-cached context above.`,
+          `Previous milestone(s) in this Epoch completed cleanly (exit=0) and remain live in your active KV-cached context above.`,
           `</preloaded_context>`,
           formatSteeringAddendum(state.steeringLog),
           ``,
@@ -2228,57 +2435,9 @@ export async function runAutonomousPipeline(
       const filesBeforeSet = new Set(
         (await listWorkspaceSourceFiles(rootDir)).map((p) => p.replaceAll('\\', '/')),
       );
-      await writeLiveStatusDashboard(
-        rootDir,
-        state,
-        `Stage 2: Milestone ${ms.id} (${idx + 1}/${state.milestones.length}) — ${ms.title} [Plan -> Anti-Demo Critique -> Stream 1-2 Files -> Build]`,
-        latestIrStats,
-      );
 
-      // Run milestone with full live Alt+M immediate steer preemption support
-      let milestoneExecuted = false;
-      let nextPassForceReset = shouldStartCleanEpoch;
-      let nextPassDeepThink: number | undefined = undefined;
-      while (!milestoneExecuted) {
-        try {
-          await runAuthorPass(`milestone-${ms.id}`, authorPrompt, {
-            forceReset: nextPassForceReset,
-            deepThinkPhases: nextPassDeepThink,
-          });
-          milestoneExecuted = true;
-        } catch (err) {
-          if (err instanceof ImmediateSteerInterrupt) {
-            steer.consumeImmediate();
-            state.steeringLog.push(err.steerMessage);
-            await savePipelineState(rootDir, state);
-            steer.emit(
-              'steer',
-              `[AutoPipeline:stage2:${ms.id}] Interrupted by Alt+M -> applying immediate course-correction now...`,
-            );
-            const chatEmpty = config.getGeminiClient().getHistory().length === 0;
-            authorPrompt = `${await buildAuthorPromptForMilestone(chatEmpty)}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${err.steerMessage}\nApply this correction cleanly across the active component and re-verify compilation.`;
-            nextPassForceReset = chatEmpty;
-            nextPassDeepThink = 0;
-            continue;
-          }
-          throw err;
-        }
-      }
-
-      // If user sent an Alt+M immediate steer right as the pass finished, apply it immediately
-      const { imm } = await absorbPendingSteering();
-      if (imm) {
-        await runAuthorPass(
-          `milestone-${ms.id}-steer`,
-          `${authorPrompt}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${imm}\nApply this correction across all relevant files in ONE consolidated batch and re-verify compilation.`,
-          { deepThinkPhases: 0 },
-        );
-      }
-
-      // Deterministic Milestone Completion Gate:
-      // 1. Verify expected source files named in ms.body actually exist on disk.
-      // 2. Verify every CMake --target <name> specified in ms.body actually produced its compiled artifact in build/.
-      // 3. If anything is missing, run up to 2 automatic remediation passes (skipping 2-phase read-only DeepThink!).
+      // Deterministic Milestone Completion Gate (defined BEFORE execution so ZeroWasteGate
+      // can skip redundant trailing summary turns immediately upon clean exit=0 build!).
       const checkMilestoneGate = async (): Promise<{ ok: boolean; reasons: string[] }> => {
         const reasons: string[] = [];
         const currentFiles = (await listWorkspaceSourceFiles(rootDir)).map((p) =>
@@ -2372,6 +2531,59 @@ export async function runAutonomousPipeline(
 
         return { ok: reasons.length === 0, reasons };
       };
+      const canEarlyExitMilestone = async (): Promise<boolean> =>
+        (await checkMilestoneGate()).ok;
+
+      await writeLiveStatusDashboard(
+        rootDir,
+        state,
+        `Stage 2: Milestone ${ms.id} (${idx + 1}/${state.milestones.length}) — ${ms.title} [Plan -> Anti-Demo Critique -> Stream 1-2 Files -> Build]`,
+        latestIrStats,
+      );
+
+      // Run milestone with full live Alt+M immediate steer preemption support
+      let milestoneExecuted = false;
+      let nextPassForceReset = shouldStartCleanEpoch;
+      let nextPassDeepThink: number | undefined = undefined;
+      while (!milestoneExecuted) {
+        try {
+          await runAuthorPass(`milestone-${ms.id}`, authorPrompt, {
+            forceReset: nextPassForceReset,
+            deepThinkPhases: nextPassDeepThink,
+            canEarlyExitOnCleanTools: canEarlyExitMilestone,
+          });
+          milestoneExecuted = true;
+        } catch (err) {
+          if (err instanceof ImmediateSteerInterrupt) {
+            steer.consumeImmediate();
+            state.steeringLog.push(err.steerMessage);
+            await savePipelineState(rootDir, state);
+            steer.emit(
+              'steer',
+              `[AutoPipeline:stage2:${ms.id}] Interrupted by Alt+M -> applying immediate course-correction now...`,
+            );
+            const chatEmpty = config.getGeminiClient().getHistory().length === 0;
+            authorPrompt = `${await buildAuthorPromptForMilestone(chatEmpty)}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${err.steerMessage}\nApply this correction cleanly across the active component and re-verify compilation.`;
+            nextPassForceReset = chatEmpty;
+            nextPassDeepThink = 0;
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      // If user sent an Alt+M immediate steer right as the pass finished, apply it immediately
+      const { imm } = await absorbPendingSteering();
+      if (imm) {
+        await runAuthorPass(
+          `milestone-${ms.id}-steer`,
+          `${authorPrompt}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${imm}\nApply this correction across all relevant files in ONE consolidated batch and re-verify compilation.`,
+          {
+            deepThinkPhases: 0,
+            canEarlyExitOnCleanTools: canEarlyExitMilestone,
+          },
+        );
+      }
 
       let gate = await checkMilestoneGate();
       for (let retry = 1; !gate.ok && retry <= 2; retry++) {
@@ -2392,6 +2604,7 @@ export async function runAutonomousPipeline(
         ].join('\n');
         await runAuthorPass(`milestone-${ms.id}-remediate-${retry}`, remediationPrompt, {
           deepThinkPhases: 0,
+          canEarlyExitOnCleanTools: canEarlyExitMilestone,
         });
         gate = await checkMilestoneGate();
       }

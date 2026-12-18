@@ -728,6 +728,7 @@ export class GeminiChat {
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           let isConnectionPhase = true;
           let streamedWriteChars = 0;
+          let streamedThoughtChars = 0;
           let sawStreamingWriteFence = false;
           try {
             if (attempt > 0) {
@@ -753,14 +754,18 @@ export class GeminiChat {
             isConnectionPhase = false;
             for await (const chunk of stream) {
               for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
-                if (typeof part.text === 'string' && !part.thought) {
-                  streamedWriteChars += part.text.length;
-                  if (
-                    !sawStreamingWriteFence &&
-                    (part.text.includes('<<<WRITE_FILE:') ||
-                      part.text.includes('<<<END_WRITE_FILE:'))
-                  ) {
-                    sawStreamingWriteFence = true;
+                if (typeof part.text === 'string') {
+                  if (part.thought) {
+                    streamedThoughtChars += part.text.length;
+                  } else {
+                    streamedWriteChars += part.text.length;
+                    if (
+                      !sawStreamingWriteFence &&
+                      (part.text.includes('<<<WRITE_FILE:') ||
+                        part.text.includes('<<<END_WRITE_FILE:'))
+                    ) {
+                      sawStreamingWriteFence = true;
+                    }
                   }
                 }
               }
@@ -810,9 +815,13 @@ export class GeminiChat {
             // DO NOT blind-retry the identical prompt from file #1 (which would waste 10+ minutes
             // re-emitting already-flushed files!). Immediately surface InvalidStreamError so
             // nonInteractiveCli's STREAM DROP RECOVERY resumes cleanly from the exact next file.
-            if (sawStreamingWriteFence || streamedWriteChars >= 4000) {
+            if (
+              sawStreamingWriteFence ||
+              streamedWriteChars >= 500 ||
+              streamedThoughtChars >= 2000
+            ) {
               process.stderr.write(
-                `[GeminiChat] Mid-stream drop after ${streamedWriteChars} streamed chars (sawWriteFence=${sawStreamingWriteFence}); skipping blind from-scratch retry so caller can resume incrementally.\n`,
+                `[GeminiChat] Mid-stream drop after ${streamedWriteChars} text / ${streamedThoughtChars} thought chars (sawWriteFence=${sawStreamingWriteFence}); skipping blind from-scratch retry so caller can resume incrementally with KV prefix preserved.\n`,
               );
               if (error instanceof InvalidStreamError) {
                 throw error;

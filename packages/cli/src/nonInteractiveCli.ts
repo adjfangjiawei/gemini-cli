@@ -712,42 +712,58 @@ export async function runNonInteractive(
         }
 
         // Automatic mid-stream 502 / transient drop recovery across ALL phases
-        // (DeepThink Phase 1/2 planning AND Execution file streaming!):
-        // - In Execution: preserve all LIVE-flushed files on disk and inline them.
-        // - In DeepThink Phase 1/2: preserve already-streamed blueprint/critique text
-        //   and seamlessly continue verbatim without crashing the pipeline!
+        // (DeepThink Phase 1/2 planning AND Execution file streaming!) WITH 100%
+        // KV PREFIX CACHE PRESERVATION:
+        // - NEVER mutate contents[0] (or the dropped user turn) by appending recovery text!
+        //   Mutating contents[0] destroys the 166K+ implicit KV prefix cache!
+        // - Instead, if partial text/files were emitted before the drop, commit the EXACT
+        //   original user turn verbatim + the salvaged partial model turn into chat history,
+        //   and send a compact continuation turn as the next user message (100% append-only!).
+        // - If ZERO visible output arrived before the drop, resend the EXACT unmodified user turn!
         if (
           invalidStreamError &&
           streamDropRecoveries < MAX_STREAM_DROP_RECOVERIES
         ) {
           streamDropRecoveries++;
           const needReattachQuery = !queryCommittedInPass;
+          const droppedUserTurn: Content = needReattachQuery
+            ? { role: 'user', parts: query }
+            : (currentMessages[0] ?? { role: 'user', parts: query });
+
           if (!inExecutionPhase) {
-            if (turnReadableText.trim().length > 0) {
+            const newVisible = turnReadableText.trim();
+            if (newVisible.length > 0) {
               partialDeepThinkText = partialDeepThinkText
-                ? `${partialDeepThinkText}\n${turnReadableText.trim()}`
-                : turnReadableText.trim();
+                ? `${partialDeepThinkText}\n${newVisible}`
+                : newVisible;
             }
             process.stderr.write(
-              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialDeepThinkText.length} streamed chars (reattachQuery=${needReattachQuery}).\n`,
+              `[DeepThink:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop during DeepThink phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} (${invalidStreamError}); preserving ${partialDeepThinkText.length} streamed chars (KV prefix immutable).\n`,
             );
-            const resumePlanMsg = [
-              `[STREAM DROP RECOVERY ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES} — DEEP-THINK PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases}]`,
-              `A transient upstream network/502 error interrupted your previous stream mid-blueprint.`,
-              partialDeepThinkText.length > 0
-                ? `The portion of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} Markdown blueprint already emitted before the drop is preserved verbatim below:\n\n<<<ALREADY_EMITTED_BLUEPRINT>>>\n${partialDeepThinkText}\n<<<END_ALREADY_EMITTED_BLUEPRINT>>>\n\nDo NOT repeat the text above and DO NOT call any tools (all context is already above). Immediately continue verbatim from the exact cutoff point and complete the remainder of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text (still do NOT write code files yet).`
-                : `No visible blueprint text arrived before the drop. DO NOT call any tools (all context is already above). Immediately emit your COMPLETE Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text RIGHT NOW (still do NOT write code files yet).`,
-            ].join('\n');
             invalidStreamError = undefined;
-            const recoveryParts: Part[] = needReattachQuery
-              ? [...query, { text: `\n\n${resumePlanMsg}` }]
-              : [{ text: resumePlanMsg }];
-            currentMessages = [{ role: 'user', parts: recoveryParts }];
+            if (newVisible.length > 0) {
+              // Commit EXACT original user turn + salvaged partial model text (append-only, contents[0] 100% immutable!)
+              geminiClient.getChat().addHistory(droppedUserTurn);
+              geminiClient.getChat().addHistory({
+                role: 'model',
+                parts: [{ text: newVisible }],
+              });
+              queryCommittedInPass = true;
+              const continueMsg = [
+                `[STREAM DROP CONTINUATION ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES} — DEEP-THINK PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases}]`,
+                `A transient upstream network drop interrupted your previous response right after the text above. Do NOT repeat any already emitted text and DO NOT call any tools. Immediately continue verbatim from the exact cutoff point and finish the remainder of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text (still do NOT write code files yet).`,
+              ].join('\n');
+              currentMessages = [{ role: 'user', parts: [{ text: continueMsg }] }];
+            } else {
+              // Zero visible text arrived before drop: resend EXACT original user turn unmodified so contents[0] hash stays 100% identical!
+              currentMessages = [droppedUserTurn];
+            }
             continue;
           }
+
           const alreadyDone = Array.from(new Set(flushedAcrossRecoveries));
           process.stderr.write(
-            `[StreamingFileMaterializer:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop (${invalidStreamError}); ${alreadyDone.length} file(s) already safely on disk.\n`,
+            `[StreamingFileMaterializer:RECOVER ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES}] Recovering from mid-stream drop (${invalidStreamError}); ${alreadyDone.length} file(s) already safely on disk (KV prefix immutable).\n`,
           );
           const inlinedParts: string[] = [];
           let inlinedBytes = 0;
@@ -781,10 +797,27 @@ export async function runNonInteractive(
             .filter(Boolean)
             .join('\n');
           invalidStreamError = undefined;
-          const execRecoveryParts: Part[] = needReattachQuery
-            ? [...query, { text: `\n\n${resumeMsg}` }]
-            : [{ text: resumeMsg }];
-          currentMessages = [{ role: 'user', parts: execRecoveryParts }];
+          const partialExecText = turnReadableText.trim();
+          if (partialExecText.length > 0 || alreadyDone.length > 0) {
+            // Preserve dropped user turn verbatim so prefix hash stays 100% immutable!
+            geminiClient.getChat().addHistory(droppedUserTurn);
+            geminiClient.getChat().addHistory({
+              role: 'model',
+              parts: [
+                {
+                  text:
+                    partialExecText.length > 0
+                      ? partialExecText.slice(0, 4000)
+                      : `[Interrupted mid-stream after flushing: ${alreadyDone.join(', ')}]`,
+                },
+              ],
+            });
+            queryCommittedInPass = true;
+            currentMessages = [{ role: 'user', parts: [{ text: resumeMsg }] }];
+          } else {
+            // Zero output before drop: resend exact original user turn unmodified!
+            currentMessages = [droppedUserTurn];
+          }
           continue;
         }
 

@@ -23,8 +23,14 @@ const TRUNCATION_INDICATOR = '...';
 const DEFAULT_IGNORED_FOLDERS = new Set([
   'node_modules',
   '.git',
+  'build',
   'dist',
   '__pycache__',
+  'blobs',
+  'api-dumps',
+  'dense-nl-cache',
+  'compressed-ir',
+  'pipeline',
 ]);
 
 // --- Interfaces ---

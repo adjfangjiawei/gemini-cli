@@ -23,7 +23,7 @@ import { RadioButtonSelect } from '../components/shared/RadioButtonSelect.js';
 import { useKeypress } from '../hooks/useKeypress.js';
 import { validateAuthMethodWithSettings } from './useAuth.js';
 import { runExitCleanup } from '../../utils/cleanup.js';
-import { Text } from 'ink';
+import { Box, Text } from 'ink';
 import { RELAUNCH_EXIT_CODE } from '../../utils/processUtils.js';
 
 // Mocks
@@ -50,14 +50,14 @@ vi.mock('../hooks/useKeypress.js', () => ({
 
 vi.mock('../components/shared/RadioButtonSelect.js', () => ({
   RadioButtonSelect: vi.fn(({ items, initialIndex }) => (
-    <>
+    <Box flexDirection="column">
       {items.map((item: { value: string; label: string }, index: number) => (
         <Text key={item.value}>
           {index === initialIndex ? '(selected)' : '(not selected)'}{' '}
           {item.label}
         </Text>
       ))}
-    </>
+    </Box>
   )),
 }));
 
@@ -81,6 +81,8 @@ describe('AuthDialog', () => {
     vi.stubEnv('GEMINI_CLI_USE_COMPUTE_ADC', undefined as unknown as string);
     vi.stubEnv('GEMINI_DEFAULT_AUTH_TYPE', undefined as unknown as string);
     vi.stubEnv('GEMINI_API_KEY', undefined as unknown as string);
+    vi.stubEnv('OPENAI_API_KEY', '');
+    vi.stubEnv('GEMINI_CLI_PROVIDER', '');
 
     props = {
       config: {
@@ -106,6 +108,15 @@ describe('AuthDialog', () => {
   });
 
   describe('Environment Variable Effects on Auth Options', () => {
+    it('selects GPT when the provider explicitly overrides saved Gemini authentication', async () => {
+      vi.stubEnv('GEMINI_CLI_PROVIDER', 'openai');
+      props.settings.merged.security.auth.selectedType = AuthType.USE_GEMINI;
+      const { unmount } = await renderWithProviders(<AuthDialog {...props} />);
+      const { items, initialIndex } =
+        mockedRadioButtonSelect.mock.calls.at(-1)![0];
+      expect(items[initialIndex].value).toBe(AuthType.USE_OPENAI);
+      unmount();
+    });
     const cloudShellLabel = 'Use Cloud Shell user credentials';
     const metadataServerLabel =
       'Use metadata server application default credentials';

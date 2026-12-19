@@ -24,10 +24,19 @@ export async function validateAuthMethod(
   }
 
   if (authMethod === AuthType.GATEWAY) {
-    if (!process.env['GOOGLE_GEMINI_BASE_URL'] && !process.env['GEMINI_API_KEY']) {
+    if (
+      !process.env['GOOGLE_GEMINI_BASE_URL'] &&
+      !process.env['GEMINI_API_KEY']
+    ) {
       return 'When using Gateway auth, specify GOOGLE_GEMINI_BASE_URL (and GEMINI_API_KEY if required by your gateway).';
     }
     return null;
+  }
+
+  if (authMethod === AuthType.USE_OPENAI) {
+    return process.env['OPENAI_API_KEY']
+      ? null
+      : 'When using OpenAI, specify the OPENAI_API_KEY environment variable. Set OPENAI_BASE_URL for a compatible gateway.';
   }
 
   if (authMethod === AuthType.USE_GEMINI) {

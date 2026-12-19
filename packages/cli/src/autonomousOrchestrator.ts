@@ -8,18 +8,37 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { glob } from 'glob';
 import { ThinkingLevel, type Content, type Part } from '@google/genai';
 import {
   LlmRole,
   kvPutBatch,
   resetKvSyncWatermark,
+  getProviderReplay,
   type Config,
   type ResumedSessionData,
 } from '@google/gemini-cli-core';
+import {
+  savePipelineState,
+  withPipelineLock,
+  type Milestone,
+  type PipelineCheckpointState,
+} from './pipelineRecords.js';
+export {
+  getLatestPipelineStatePath,
+  loadLatestPipelineState,
+  type PipelineCheckpointState,
+  type Milestone,
+} from './pipelineRecords.js';
 import type { LoadedSettings } from './config/settings.js';
 import { runNonInteractive } from './nonInteractiveCli.js';
+import { buildCleanRoomContinuation } from './cleanRoomContinuation.js';
+import {
+  loadInterruptedAuthorRequest,
+  type InterruptedAuthorRequest,
+} from './authorRequestRecovery.js';
+import { isRecord } from './utils/settingsUtils.js';
 
 /**
  * Fully Autonomous, Interactive-Steerable & Resumable 5-Stage Clean-Room Orchestrator
@@ -45,9 +64,30 @@ import { runNonInteractive } from './nonInteractiveCli.js';
  */
 
 const SOURCE_EXTS = new Set([
-  '.h', '.hpp', '.hh', '.hxx', '.c', '.cc', '.cpp', '.cxx', '.ixx',
-  '.ts', '.tsx', '.js', '.mjs', '.cjs', '.py', '.rs', '.go', '.lua',
-  '.yaml', '.yml', '.cmake', '.toml', '.json', '.sh',
+  '.h',
+  '.hpp',
+  '.hh',
+  '.hxx',
+  '.c',
+  '.cc',
+  '.cpp',
+  '.cxx',
+  '.ixx',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.py',
+  '.rs',
+  '.go',
+  '.lua',
+  '.yaml',
+  '.yml',
+  '.cmake',
+  '.toml',
+  '.json',
+  '.sh',
 ]);
 
 const IGNORE_GLOBS = [
@@ -69,34 +109,10 @@ const PURE_QA_PREFIX_RE =
   /^(what|who|why|how|when|where|explain|summarize|translate|什么是|解释|总结|翻译|请问|帮我看看)/i;
 
 export class ImmediateSteerInterrupt extends Error {
-  constructor(public readonly steerMessage: string) {
+  constructor(readonly steerMessage: string) {
     super(`Immediate steer interrupt: ${steerMessage}`);
     this.name = 'ImmediateSteerInterrupt';
   }
-}
-
-export interface PipelineCheckpointState {
-  version: 1;
-  runId: string;
-  outDir: string;
-  traceFile: string;
-  dumpDir: string;
-  status: 'running' | 'paused' | 'completed' | 'failed';
-  input: string;
-  stage1aDone?: boolean;
-  stage1aAuditRound?: number;
-  stage1aConverged?: boolean;
-  stage1bCompletedBatches?: number[];
-  stage1Done: boolean;
-  milestones: Milestone[];
-  completedMilestones: string[];
-  stage3Done: boolean;
-  reviewVerdict: string;
-  stage4Done: boolean;
-  stage5Done: boolean;
-  verifyExit: number | null;
-  steeringLog: string[];
-  updatedAt: string;
 }
 
 export class AutonomousSteerController {
@@ -104,8 +120,11 @@ export class AutonomousSteerController {
   private immediateMsg: string | null = null;
   private activeAbort: AbortController | null = null;
   private userCancelled = false;
-  public isRunning = false;
-  public onEvent?: (kind: 'info' | 'stage' | 'steer' | 'error' | 'done', msg: string) => void;
+  isRunning = false;
+  onEvent?: (
+    kind: 'info' | 'stage' | 'steer' | 'error' | 'done',
+    msg: string,
+  ) => void;
 
   enqueue(message: string): void {
     const t = message.trim();
@@ -166,43 +185,6 @@ export class AutonomousSteerController {
   }
 }
 
-export function getLatestPipelineStatePath(rootDir: string): string {
-  return path.join(rootDir, '.gemini', 'pipeline', 'latest-state.json');
-}
-
-export function loadLatestPipelineState(
-  rootDir: string,
-): PipelineCheckpointState | null {
-  const p = getLatestPipelineStatePath(rootDir);
-  if (!fsSync.existsSync(p)) return null;
-  try {
-    const parsed = JSON.parse(
-      fsSync.readFileSync(p, 'utf8'),
-    ) as PipelineCheckpointState;
-    if (parsed && parsed.version === 1 && parsed.outDir) {
-      return parsed;
-    }
-  } catch {
-    // ignore corrupt checkpoint
-  }
-  return null;
-}
-
-async function savePipelineState(
-  rootDir: string,
-  state: PipelineCheckpointState,
-): Promise<void> {
-  state.updatedAt = new Date().toISOString();
-  const payload = JSON.stringify(state, null, 2);
-  await fs.mkdir(state.outDir, { recursive: true });
-  await fs.writeFile(path.join(state.outDir, 'state.json'), payload, 'utf8');
-  const latestPath = getLatestPipelineStatePath(rootDir);
-  await fs.mkdir(path.dirname(latestPath), { recursive: true });
-  const tmp = `${latestPath}.tmp.${process.pid}`;
-  await fs.writeFile(tmp, payload, 'utf8');
-  await fs.rename(tmp, latestPath);
-}
-
 export function shouldUseAutonomousPipeline(
   input: string,
   explicitAutonomous: boolean,
@@ -211,10 +193,7 @@ export function shouldUseAutonomousPipeline(
   if (explicitSimple || process.env['GEMINI_SIMPLE_MODE'] === '1') {
     return false;
   }
-  if (
-    explicitAutonomous ||
-    process.env['GEMINI_AUTONOMOUS_PIPELINE'] === '1'
-  ) {
+  if (explicitAutonomous || process.env['GEMINI_AUTONOMOUS_PIPELINE'] === '1') {
     return true;
   }
   if (process.env['GEMINI_AUTONOMOUS_PIPELINE'] === '0') {
@@ -272,6 +251,9 @@ async function cleanRoomStreamCall(opts: {
 }): Promise<CleanRoomResult> {
   const contentGenerator = opts.config.getContentGenerator();
   const maxCont = opts.maxContinuations ?? 3;
+  const effectiveThinking =
+    contentGenerator.getRequestMetadata?.({ model: opts.model, contents: [] })
+      .thinkingLevel ?? opts.thinkingLevel;
 
   let fullText = '';
   let fullThought = '';
@@ -286,8 +268,10 @@ async function cleanRoomStreamCall(opts: {
 
   for (let attempt = 0; attempt <= maxCont; attempt++) {
     const isCont = attempt > 0;
-    const subStage = isCont ? `${opts.stageName}-cont${attempt}` : opts.stageName;
-    const activeThinking = opts.thinkingLevel;
+    const subStage = isCont
+      ? `${opts.stageName}-cont${attempt}`
+      : opts.stageName;
+    const activeThinking = effectiveThinking;
     const t0 = Date.now();
     const ac = opts.steer
       ? opts.steer.createStepAbortController()
@@ -295,28 +279,13 @@ async function cleanRoomStreamCall(opts: {
 
     const prefixTurns: Content[] = opts.priorTurns ?? [];
     const sentSuffixTurns: Content[] = isCont
-      ? fullText.length > 0 && contTurns.length > 0
-        ? [
-            ...contTurns,
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `Your previous output was interrupted (${finishReason ?? 'STREAM_TIMEOUT'}) mid-stream. Continue VERBATIM from the exact next character after:\n<<<TAIL_ANCHOR>>>\n${fullText.slice(-1500)}\n<<<END_TAIL_ANCHOR>>>\nDo NOT repeat already emitted text, do NOT add greetings or markdown wrappers, finish all remaining lines and closing fences cleanly.`,
-                },
-              ],
-            },
-          ]
-        : [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `${opts.userPrompt}\n\n<prior_reasoning_checkpoint>\nYour previous stream hit an upstream timeout while finishing deep thinking before outputting final text. Your completed reasoning notes are preserved below—DO NOT re-derive from scratch; immediately output the COMPLETE, exhaustive final specification/document right now!\n\n${fullThought.slice(-36000)}\n</prior_reasoning_checkpoint>`,
-                },
-              ],
-            },
-          ]
+      ? buildCleanRoomContinuation({
+          userPrompt: opts.userPrompt,
+          committedTurns: contTurns,
+          text: fullText,
+          thought: fullThought,
+          finishReason,
+        })
       : [{ role: 'user', parts: [{ text: opts.userPrompt }] }];
     const contents: Content[] = [...prefixTurns, ...sentSuffixTurns];
 
@@ -328,11 +297,11 @@ async function cleanRoomStreamCall(opts: {
     ).toFixed(1);
     opts.steer?.emit(
       'stage',
-      `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB} (via @google/genai SDK)`,
+      `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB} (via configured content generator)`,
     );
     if (!opts.steer) {
       process.stderr.write(
-        `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB} (via @google/genai SDK)\n`,
+        `[AutoPipeline:${subStage}] -> model=${opts.model} thinking=${activeThinking} reqKB=${reqKB} (via configured content generator)\n`,
       );
     }
 
@@ -342,7 +311,8 @@ async function cleanRoomStreamCall(opts: {
     let text = '';
     let thought = '';
     let attemptThoughtSig: string | undefined;
-    let usage: Record<string, number> = {};
+    const providerParts: Part[] = [];
+    const usage: Record<string, number> = {};
     finishReason = null;
     let chunks = 0;
     let lastLog = t0;
@@ -379,6 +349,7 @@ async function cleanRoomStreamCall(opts: {
         for (const c of chunk.candidates || []) {
           if (c.finishReason) finishReason = String(c.finishReason);
           for (const p of c.content?.parts || []) {
+            if (getProviderReplay(p)) providerParts.push(p);
             const sig = (p as { thoughtSignature?: string }).thoughtSignature;
             if (typeof sig === 'string' && sig.length > 0) {
               attemptThoughtSig = sig;
@@ -399,7 +370,10 @@ async function cleanRoomStreamCall(opts: {
         }
       }
     } catch (err) {
-      if (ac.signal.aborted && ac.signal.reason instanceof ImmediateSteerInterrupt) {
+      if (
+        ac.signal.aborted &&
+        ac.signal.reason instanceof ImmediateSteerInterrupt
+      ) {
         throw ac.signal.reason;
       }
       if (opts.steer?.isUserCancelled()) {
@@ -481,12 +455,25 @@ async function cleanRoomStreamCall(opts: {
     if (opts.steer) opts.steer.emit('stage', doneMsg);
     else process.stderr.write(`${doneMsg}\n`);
 
+    const attemptModelParts: Part[] = [...providerParts];
     if (text.length > 0) {
       const attemptModelPart: Part = attemptThoughtSig
         ? ({ text, thoughtSignature: attemptThoughtSig } as Part)
         : { text };
-      contTurns = [...sentSuffixTurns, { role: 'model', parts: [attemptModelPart] }];
+      attemptModelParts.unshift(attemptModelPart);
+    } else if (thought && providerParts.length === 0) {
+      attemptModelParts.push({
+        text: thought,
+        thought: true,
+        ...(attemptThoughtSig ? { thoughtSignature: attemptThoughtSig } : {}),
+      });
     }
+    contTurns = [
+      ...sentSuffixTurns,
+      ...(attemptModelParts.length
+        ? [{ role: 'model', parts: attemptModelParts }]
+        : []),
+    ];
 
     if (!streamError && finishReason === 'STOP' && fullText.trim().length > 0) {
       committedTurns = contTurns;
@@ -506,8 +493,17 @@ async function cleanRoomStreamCall(opts: {
       `[AutoPipeline:${opts.stageName}] Failed: produced 0 output characters across ${maxCont + 1} attempts (last finishReason=${finishReason}).`,
     );
   }
+  if (finishReason !== 'STOP') {
+    throw new Error(
+      `[AutoPipeline:${opts.stageName}] Continuations exhausted without a complete response (${finishReason ?? 'NO_FINISH_REASON'}). Partial output remains in the response dumps.`,
+    );
+  }
 
-  await fs.writeFile(path.join(opts.outDir, `${opts.stageName}.md`), fullText, 'utf8');
+  await fs.writeFile(
+    path.join(opts.outDir, `${opts.stageName}.md`),
+    fullText,
+    'utf8',
+  );
   if (opts.readablePath) {
     await fs.mkdir(path.dirname(opts.readablePath), { recursive: true });
     const hitPct =
@@ -517,11 +513,21 @@ async function cleanRoomStreamCall(opts: {
     const readableDoc = [
       `# ${opts.stageName}`,
       '',
-      `- **Model**: \`${opts.model}\` | **ThinkingLevel**: \`${opts.thinkingLevel}\` | **Duration**: ${Math.round(totalDurationMs / 1000)}s | **Finish**: \`${finishReason ?? 'UNKNOWN'}\``,
+      `- **Model**: \`${opts.model}\` | **ThinkingLevel**: \`${effectiveThinking}\` | **Duration**: ${Math.round(totalDurationMs / 1000)}s | **Finish**: \`${finishReason ?? 'UNKNOWN'}\``,
       `- **Tokens**: in=${lastPromptTokens} (cached=${lastCachedTokens} / ${hitPct}), out=${totalCandidatesTokens} | **Text**: ${fullText.length} chars | **Thought**: ${fullThought.length} chars`,
       '',
       ...(fullThought.trim().length > 0
-        ? ['<details>', '<summary>Deep Thinking Process (click to expand)</summary>', '', fullThought.trim(), '', '</details>', '', '---', '']
+        ? [
+            '<details>',
+            '<summary>Deep Thinking Process (click to expand)</summary>',
+            '',
+            fullThought.trim(),
+            '',
+            '</details>',
+            '',
+            '---',
+            '',
+          ]
         : []),
       fullText.trim(),
       '',
@@ -582,7 +588,10 @@ function deterministicCompressFile(relPath: string, raw: string): string {
   for (const line of lines) {
     let t = line.trim();
     if (!t || t === '{' || t === '}') continue;
-    if ((ext === '.yaml' || ext === '.yml' || ext === '.py') && t.startsWith('#')) {
+    if (
+      (ext === '.yaml' || ext === '.yml' || ext === '.py') &&
+      t.startsWith('#')
+    ) {
       continue;
     }
     if (ext === '.lua' && t.startsWith('--')) continue;
@@ -618,7 +627,12 @@ async function syncDenseLogicCache(opts: {
   await fs.mkdir(cacheDir, { recursive: true });
   const files = await listWorkspaceSourceFiles(opts.rootDir);
 
-  const uncached: Array<{ rel: string; raw: string; sha: string; bytes: number }> = [];
+  const uncached: Array<{
+    rel: string;
+    raw: string;
+    sha: string;
+    bytes: number;
+  }> = [];
   let cacheHits = 0;
   let uncachedBytes = 0;
 
@@ -718,7 +732,11 @@ async function syncDenseLogicCache(opts: {
               finalBody = det;
             }
           }
-          await fs.writeFile(path.join(cacheDir, `${meta.sha}.md`), finalBody, 'utf8');
+          await fs.writeFile(
+            path.join(cacheDir, `${meta.sha}.md`),
+            finalBody,
+            'utf8',
+          );
           compiledNow++;
         }
       }
@@ -812,7 +830,9 @@ async function materializeCompressedIrMirror(
     tableRows.push(
       `| \`${rel}\` | ${lines} | ${(rawBytes / 1024).toFixed(1)} KB | ${(irBytes / 1024).toFixed(1)} KB | **${ratio}x** | ${mode} |`,
     );
-    allBlocks.push(`## \`${rel}\` (${lines}L, ${(rawBytes / 1024).toFixed(1)}KB -> ${(irBytes / 1024).toFixed(1)}KB, ${ratio}x, ${mode})\n\n${irBody}`);
+    allBlocks.push(
+      `## \`${rel}\` (${lines}L, ${(rawBytes / 1024).toFixed(1)}KB -> ${(irBytes / 1024).toFixed(1)}KB, ${ratio}x, ${mode})\n\n${irBody}`,
+    );
   }
 
   const totalRatio =
@@ -827,7 +847,9 @@ async function materializeCompressedIrMirror(
     ``,
     `| Source File | Raw LOC | Raw Size | Compressed IR | Ratio | Mode |`,
     `|---|---:|---:|---:|---:|---|`,
-    ...(tableRows.length > 0 ? tableRows : ['| *(no source files yet)* | 0 | 0 KB | 0 KB | - | - |']),
+    ...(tableRows.length > 0
+      ? tableRows
+      : ['| *(no source files yet)* | 0 | 0 KB | 0 KB | - | - |']),
     ``,
     `---`,
     ``,
@@ -835,8 +857,16 @@ async function materializeCompressedIrMirror(
     '',
   ].join('\n');
 
-  await fs.writeFile(path.join(mirrorRoot, 'ALL_COMPRESSED_REPO.md'), summaryDoc, 'utf8');
-  await fs.writeFile(path.join(outDir, 'LIVE_COMPRESSED_REPO.md'), summaryDoc, 'utf8');
+  await fs.writeFile(
+    path.join(mirrorRoot, 'ALL_COMPRESSED_REPO.md'),
+    summaryDoc,
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(outDir, 'LIVE_COMPRESSED_REPO.md'),
+    summaryDoc,
+    'utf8',
+  );
 
   return {
     totalFiles: files.length,
@@ -866,12 +896,15 @@ async function writeLiveStatusDashboard(
       const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
       lines.forEach((line, i) => {
         try {
-          const r = JSON.parse(line) as Record<string, unknown>;
+          const raw: unknown = JSON.parse(line);
+          if (!isRecord(raw)) return;
+          const r = raw;
           const pTok = Number(r['promptTokens'] ?? 0);
           const cTok = Number(r['cachedTokens'] ?? 0);
           const oTok = Number(r['candidatesTokens'] ?? 0);
           const durS = Math.round(Number(r['durationMs'] ?? 0) / 1000);
-          const hitPct = pTok > 0 ? `${Math.round((cTok / pTok) * 100)}%` : '0%';
+          const hitPct =
+            pTok > 0 ? `${Math.round((cTok / pTok) * 100)}%` : '0%';
           const stage = String(r['stage'] ?? r['role'] ?? 'main');
           const model = String(r['model'] ?? '');
           const lvl = String(r['thinkingLevel'] ?? 'UNSET');
@@ -938,7 +971,11 @@ async function writeLiveStatusDashboard(
     `## API Calls Telemetry (${traceRows.length} calls)`,
     `| # | Stage | Model | Thinking | Input | Cached (%) | Output | Dur | Finish |`,
     `|---:|---|---|---|---:|---:|---:|---:|---|`,
-    ...(traceRows.length > 0 ? traceRows : ['| - | *(Waiting for first call completion...)* | - | - | - | - | - | - | - |']),
+    ...(traceRows.length > 0
+      ? traceRows
+      : [
+          '| - | *(Waiting for first call completion...)* | - | - | - | - | - | - | - |',
+        ]),
     ``,
   ].join('\n');
 
@@ -1016,7 +1053,12 @@ async function buildCompressedWorkspaceSnapshot(
         ),
       )
       .slice(0, 10)
-      .map((l) => l.trim().replace(/\s*\{.*$/, '').slice(0, 72));
+      .map((l) =>
+        l
+          .trim()
+          .replace(/\s*\{.*$/, '')
+          .slice(0, 72),
+      );
     const l0Line = `@${rel}(${lines}L, L0-idx, KV:write:${rel}@latest): ${syms.join(' ; ') || '(build/config)'}`;
 
     const relLow = rel.toLowerCase();
@@ -1069,7 +1111,10 @@ async function buildCompressedWorkspaceSnapshot(
   const totalL0Reserve = loaded.reduce((s, f) => s + f.l0Bytes + 2, 0);
   const l1Budget = Math.max(0, maxBytes - totalL0Reserve);
   const ranked = [...loaded].sort(
-    (a, b) => b.priority - a.priority || b.mtimeMs - a.mtimeMs || a.rel.localeCompare(b.rel),
+    (a, b) =>
+      b.priority - a.priority ||
+      b.mtimeMs - a.mtimeMs ||
+      a.rel.localeCompare(b.rel),
   );
   const fullL1Set = new Set<string>();
   let usedL1 = 0;
@@ -1137,7 +1182,11 @@ function probeEnvironmentFacts(rootDir: string): string {
           '-c',
           'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; echo "clang++: $(/usr/lib/llvm-23/bin/clang++ --version 2>/dev/null | head -n1 || clang++ --version 2>/dev/null | head -n1)"; echo "cmake: $(cmake --version 2>/dev/null | head -n1)"; echo "ninja: $(ninja --version 2>/dev/null | head -n1)"; echo "python3: $(python3 --version 2>/dev/null)"',
         ],
-        { encoding: 'utf8', timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'] },
+        {
+          encoding: 'utf8',
+          timeout: 8000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
       ).trim();
       if (wslProbe) {
         lines.push('WSL2 Toolchains:\n' + wslProbe);
@@ -1168,7 +1217,9 @@ function probeEnvironmentFacts(rootDir: string): string {
           !b.includes('CMakeFiles'),
       );
       if (exeList.length > 0) {
-        lines.push(`Build outputs under build/: ${exeList.slice(0, 25).join(', ')}`);
+        lines.push(
+          `Build outputs under build/: ${exeList.slice(0, 25).join(', ')}`,
+        );
       }
     } catch {
       // ignore
@@ -1176,12 +1227,6 @@ function probeEnvironmentFacts(rootDir: string): string {
   }
 
   return lines.join('\n');
-}
-
-export interface Milestone {
-  id: string;
-  title: string;
-  body: string;
 }
 
 export interface SubsystemBlock {
@@ -1213,7 +1258,9 @@ function parseSubsystems(specText: string): SubsystemBlock[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(specText)) !== null) {
     const body = m[3].trim();
-    const explicitCompMatches = body.match(/^\s*[-*]\s*(?:\*\*)?(?:C|COMP|Component)[_\s-]?\d+\b/gim);
+    const explicitCompMatches = body.match(
+      /^\s*[-*]\s*(?:\*\*)?(?:C|COMP|Component)[_\s-]?\d+\b/gim,
+    );
     const fileStemSet = new Set<string>();
     const pathRe =
       /`([A-Za-z0-9_./-]+\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|ixx|rs|go|ts|tsx|js|py|lua))`/g;
@@ -1263,7 +1310,9 @@ function applyArchitecturePatches(
     if (oldTxt.length > 0 && updated.includes(oldTxt)) {
       updated = updated.replace(oldTxt, () => newTxt);
       appliedCount++;
-      summary.push(`REPLACE_BLOCK (${oldTxt.length} -> ${newTxt.length} chars)`);
+      summary.push(
+        `REPLACE_BLOCK (${oldTxt.length} -> ${newTxt.length} chars)`,
+      );
     }
   }
 
@@ -1343,7 +1392,9 @@ function applyArchitecturePatches(
       updated = `${updated.trimEnd()}\n\n${newBlock}\n`;
     }
     appliedCount++;
-    summary.push(`ADD_SUBSYSTEM ${subId}${anchorId ? ` (${relPos} ${anchorId})` : ''}`);
+    summary.push(
+      `ADD_SUBSYSTEM ${subId}${anchorId ? ` (${relPos} ${anchorId})` : ''}`,
+    );
   }
 
   return { updatedArch: updated, appliedCount, summary };
@@ -1361,7 +1412,8 @@ function groupSubsystemsIntoBatches(
     if (
       cur.length > 0 &&
       (curCount + sub.componentCount > maxPerBatch ||
-        (curCount >= targetPerBatch && curCount + sub.componentCount > targetPerBatch + 4))
+        (curCount >= targetPerBatch &&
+          curCount + sub.componentCount > targetPerBatch + 4))
     ) {
       batches.push(cur);
       cur = [];
@@ -1447,6 +1499,43 @@ export interface RunAutonomousPipelineParams {
 export async function runAutonomousPipeline(
   params: RunAutonomousPipelineParams,
 ): Promise<void> {
+  const vars = [
+    'GEMINI_BENCHMARK_TRACE_FILE',
+    'GEMINI_DUMP_API_DIR',
+    'GEMINI_READABLE_TRACE_DIR',
+    'GEMINI_ACTIVE_PASS_ID',
+    'GEMINI_THINKING_LEVEL',
+  ];
+  try {
+    await withPipelineLock(params.config.getTargetDir(), async () => {
+      const previous = vars.map((name) => [name, process.env[name]] as const);
+      try {
+        await executeAutonomousPipeline(params);
+      } finally {
+        for (const [name, value] of previous) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    });
+  } catch (error) {
+    const failure =
+      isRecord(error) && error['code'] === 'ELOCKED'
+        ? new Error(
+            'This workspace has an active autonomous pipeline. Inspect the current run before resuming.',
+          )
+        : error;
+    if (!params.steerController) throw failure;
+    params.steerController.emit(
+      'error',
+      failure instanceof Error ? failure.message : String(failure),
+    );
+  }
+}
+
+async function executeAutonomousPipeline(
+  params: RunAutonomousPipelineParams,
+): Promise<void> {
   const { config, settings, prompt_id } = params;
   const steer = params.steerController ?? new AutonomousSteerController();
   const rootDir = config.getTargetDir();
@@ -1504,7 +1593,11 @@ export async function runAutonomousPipeline(
   const readableDir = path.join(state.outDir, 'readable');
   await fs.mkdir(readableDir, { recursive: true });
   process.env['GEMINI_READABLE_TRACE_DIR'] = readableDir;
-  await writeLiveStatusDashboard(rootDir, state, 'Stage 0: Workspace Scan & Compressed IR Sync');
+  await writeLiveStatusDashboard(
+    rootDir,
+    state,
+    'Stage 0: Workspace Scan & Compressed IR Sync',
+  );
 
   const absorbPendingSteering = async () => {
     const queued = steer.drainQueued();
@@ -1527,11 +1620,12 @@ export async function runAutonomousPipeline(
   steer.isRunning = true;
   steer.emit(
     'stage',
-    `[AutoPipeline] Run=${state.runId} | Model=${model} (HIGH, 1M, KV-Memory ON) | Enter=排队 / Alt+M=立即纠偏 / 关闭后可 /resume pipeline`,
+    `[AutoPipeline] Run=${state.runId} | Model=${model} (thinking=${config.getContentGenerator().getRequestMetadata?.({ model, contents: [] }).thinkingLevel ?? 'HIGH'}, KV-Memory ON) | Enter=排队 / Alt+M=立即纠偏 / 关闭后可 /resume pipeline`,
   );
 
   const envFacts = probeEnvironmentFacts(rootDir);
   const prevNoTests = process.env['GEMINI_AUTHOR_NO_TESTS'];
+  const prevBatchMode = process.env['GEMINI_AUTHOR_BATCH_MODE'];
   const prevDeepThink = process.env['GEMINI_DEEP_THINK_PHASES'];
 
   try {
@@ -1558,7 +1652,10 @@ export async function runAutonomousPipeline(
       beforeText = snap.text;
       await fs.writeFile(beforeIrPath, beforeText, 'utf8');
     }
-    let latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+    let latestIrStats = await materializeCompressedIrMirror(
+      rootDir,
+      state.outDir,
+    );
     await writeLiveStatusDashboard(
       rootDir,
       state,
@@ -1615,7 +1712,10 @@ export async function runAutonomousPipeline(
 
       if (state.stage1aDone && fsSync.existsSync(stage1aPath)) {
         stage1ArchText = await fs.readFile(stage1aPath, 'utf8');
-        steer.emit('info', '[AutoPipeline:stage1a] Restored Stage-1A Global Architecture & Topology from checkpoint.');
+        steer.emit(
+          'info',
+          '[AutoPipeline:stage1a] Restored Stage-1A Global Architecture & Topology from checkpoint.',
+        );
       } else {
         while (!state.stage1aDone) {
           await absorbPendingSteering();
@@ -1656,7 +1756,10 @@ export async function runAutonomousPipeline(
               steer.consumeImmediate();
               state.steeringLog.push(err.steerMessage);
               await savePipelineState(rootDir, state);
-              steer.emit('steer', '[AutoPipeline:stage1a] Re-running Stage-1A Architecture with your immediate correction...');
+              steer.emit(
+                'steer',
+                '[AutoPipeline:stage1a] Re-running Stage-1A Architecture with your immediate correction...',
+              );
               continue;
             }
             throw err;
@@ -1671,26 +1774,42 @@ export async function runAutonomousPipeline(
       // requirement gaps are genuinely driven to ZERO (up to maxAuditRounds, default 10 for large systems).
       let subsystems = parseSubsystems(stage1ArchText);
       const initialDirectMs = parseMilestones(stage1ArchText);
-      const initialTotalComps = subsystems.reduce((s, b) => s + b.componentCount, 0);
+      const initialTotalComps = subsystems.reduce(
+        (s, b) => s + b.componentCount,
+        0,
+      );
 
       const isLargeArch = subsystems.length >= 4 || initialTotalComps >= 20;
       const isMediumArch = !isLargeArch && subsystems.length >= 2;
       const minAuditRounds = isLargeArch
-        ? Math.max(0, Number(process.env['GEMINI_STAGE1_MIN_AUDIT_ROUNDS'] ?? '3'))
+        ? Math.max(
+            0,
+            Number(process.env['GEMINI_STAGE1_MIN_AUDIT_ROUNDS'] ?? '3'),
+          )
         : isMediumArch
-          ? Math.max(0, Number(process.env['GEMINI_STAGE1_MIN_AUDIT_ROUNDS'] ?? '1'))
+          ? Math.max(
+              0,
+              Number(process.env['GEMINI_STAGE1_MIN_AUDIT_ROUNDS'] ?? '1'),
+            )
           : 0;
       const maxAuditRounds = isLargeArch
-        ? Math.max(minAuditRounds, Number(process.env['GEMINI_STAGE1_MAX_AUDIT_ROUNDS'] ?? '10'))
+        ? Math.max(
+            minAuditRounds,
+            Number(process.env['GEMINI_STAGE1_MAX_AUDIT_ROUNDS'] ?? '10'),
+          )
         : isMediumArch
-          ? Math.max(minAuditRounds, Number(process.env['GEMINI_STAGE1_MAX_AUDIT_ROUNDS'] ?? '5'))
+          ? Math.max(
+              minAuditRounds,
+              Number(process.env['GEMINI_STAGE1_MAX_AUDIT_ROUNDS'] ?? '5'),
+            )
           : 0;
 
       if (
         maxAuditRounds > 0 &&
         !state.stage1aConverged &&
         subsystems.length > 0 &&
-        initialDirectMs.length < Math.max(1, Math.floor(initialTotalComps * 0.8))
+        initialDirectMs.length <
+          Math.max(1, Math.floor(initialTotalComps * 0.8))
       ) {
         // CRITICAL: Prompt NEVER mentions round numbers, caps, or remaining retries!
         // Uses INCREMENTAL PATCHES on an APPEND-ONLY KV-CACHED CONVERSATION so the model NEVER
@@ -1746,7 +1865,10 @@ export async function runAutonomousPipeline(
           await absorbPendingSteering();
           const rLabel = String(auditRound).padStart(2, '0');
           const beforeSubs = parseSubsystems(stage1ArchText);
-          const beforeComps = beforeSubs.reduce((s, b) => s + b.componentCount, 0);
+          const beforeComps = beforeSubs.reduce(
+            (s, b) => s + b.componentCount,
+            0,
+          );
 
           await writeLiveStatusDashboard(
             rootDir,
@@ -1772,7 +1894,8 @@ export async function runAutonomousPipeline(
                 ].join('\n\n')
               : [
                   `## INCREMENTAL PATCHES APPLIED CLEANLY TO LIVE BLUEPRINT`,
-                  lastPatchFeedback || '(Previous pass produced no structural patches.)',
+                  lastPatchFeedback ||
+                    '(Previous pass produced no structural patches.)',
                   `Current live architecture state: **${beforeSubs.length} subsystems, ~${beforeComps} fine-grained components (${stage1ArchText.split(/\r?\n/).length} lines)**.`,
                   formatSteeringAddendum(state.steeringLog),
                   `Now audit the UPDATED live architecture (incorporating all patches above) from a fresh critical angle across ALL FIVE dimensions (remaining god-files, overloaded components, missing abstractions/decoupling, missing requirements/edge cases/failure paths, and spec precision). Emit ONLY incremental delta patches for any remaining flaws — NEVER re-emit unchanged subsystems or sections!${deeperProbeNote}`,
@@ -1791,7 +1914,10 @@ export async function runAutonomousPipeline(
               traceFile: state.traceFile,
               steer,
               maxContinuations: 4,
-              readablePath: path.join(readableDir, `00-stage1a-r${rLabel}-audit.md`),
+              readablePath: path.join(
+                readableDir,
+                `00-stage1a-r${rLabel}-audit.md`,
+              ),
             });
 
             // Append the EXACT server-executed turns (including any -contN turns and per-turn
@@ -1804,13 +1930,22 @@ export async function runAutonomousPipeline(
             const claimedConverged =
               convergedMatch?.[1]?.toUpperCase() === 'YES';
 
-            const patchResult = applyArchitecturePatches(stage1ArchText, auditRes.text);
+            const patchResult = applyArchitecturePatches(
+              stage1ArchText,
+              auditRes.text,
+            );
             let acceptedUpdate = false;
 
             if (patchResult.appliedCount > 0) {
               const candSubs = parseSubsystems(patchResult.updatedArch);
-              const candComps = candSubs.reduce((s, b) => s + b.componentCount, 0);
-              if (candSubs.length >= Math.max(1, beforeSubs.length - 1) && candComps >= beforeComps) {
+              const candComps = candSubs.reduce(
+                (s, b) => s + b.componentCount,
+                0,
+              );
+              if (
+                candSubs.length >= Math.max(1, beforeSubs.length - 1) &&
+                candComps >= beforeComps
+              ) {
                 stage1ArchText = patchResult.updatedArch;
                 await fs.writeFile(stage1aPath, stage1ArchText, 'utf8');
                 await fs.writeFile(
@@ -1828,7 +1963,10 @@ export async function runAutonomousPipeline(
               } else {
                 lastPassChangedBlueprint = false;
                 lastPatchFeedback = `Patch guard rejected regressive component count (${candComps} < ${beforeComps}); previous blueprint preserved.`;
-                steer.emit('info', `[AutoPipeline:stage1a-audit-r${rLabel}] ${lastPatchFeedback}`);
+                steer.emit(
+                  'info',
+                  `[AutoPipeline:stage1a-audit-r${rLabel}] ${lastPatchFeedback}`,
+                );
               }
             } else {
               // Fallback: if model still emitted a full <<<UPDATED_ARCHITECTURE_START>>> block, handle cleanly
@@ -1838,11 +1976,15 @@ export async function runAutonomousPipeline(
               if (updMatch && updMatch[1].trim().length > 0) {
                 const candidateArch = updMatch[1].trim();
                 const candSubs = parseSubsystems(candidateArch);
-                const candComps = candSubs.reduce((s, b) => s + b.componentCount, 0);
+                const candComps = candSubs.reduce(
+                  (s, b) => s + b.componentCount,
+                  0,
+                );
                 if (
                   candSubs.length >= Math.max(1, beforeSubs.length - 1) &&
                   candComps >= beforeComps &&
-                  candidateArch.length >= Math.floor(stage1ArchText.length * 0.85)
+                  candidateArch.length >=
+                    Math.floor(stage1ArchText.length * 0.85)
                 ) {
                   stage1ArchText = candidateArch;
                   await fs.writeFile(stage1aPath, stage1ArchText, 'utf8');
@@ -1852,7 +1994,9 @@ export async function runAutonomousPipeline(
                     'utf8',
                   );
                   acceptedUpdate = true;
-                  lastPassChangedBlueprint = candComps > beforeComps || candidateArch.length > stage1ArchText.length + 500;
+                  lastPassChangedBlueprint =
+                    candComps > beforeComps ||
+                    candidateArch.length > stage1ArchText.length + 500;
                   lastPatchFeedback = `Applied fallback full-architecture upgrade: ${beforeSubs.length} -> ${candSubs.length} subsystems, ~${beforeComps} -> ~${candComps} components.`;
                 }
               } else {
@@ -1862,7 +2006,11 @@ export async function runAutonomousPipeline(
             }
 
             state.stage1aAuditRound = auditRound;
-            if (claimedConverged && !acceptedUpdate && auditRound >= minAuditRounds) {
+            if (
+              claimedConverged &&
+              !acceptedUpdate &&
+              auditRound >= minAuditRounds
+            ) {
               state.stage1aConverged = true;
               steer.emit(
                 'stage',
@@ -1902,11 +2050,15 @@ export async function runAutonomousPipeline(
 
       subsystems = parseSubsystems(stage1ArchText);
       const directMilestones = parseMilestones(stage1ArchText);
-      const totalEstimatedComponents = subsystems.reduce((s, b) => s + b.componentCount, 0);
+      const totalEstimatedComponents = subsystems.reduce(
+        (s, b) => s + b.componentCount,
+        0,
+      );
 
       if (
         subsystems.length > 0 &&
-        directMilestones.length < Math.max(1, Math.floor(totalEstimatedComponents * 0.8))
+        directMilestones.length <
+          Math.max(1, Math.floor(totalEstimatedComponents * 0.8))
       ) {
         // ── STAGE 1B: Batched Subsystem-Group Expansion into Exhaustive 1-to-1 Single-Responsibility Milestones ──
         const batches = groupSubsystemsIntoBatches(subsystems, 22, 30);
@@ -1922,7 +2074,7 @@ export async function runAutonomousPipeline(
           '**NON-NEGOTIABLE RULES**:',
           '1. **STRICT 1-TO-1 COVERAGE (ZERO MERGING / ZERO SKIPPING)**: Emit ONE dedicated `<<<MILESTONE>>>` block for EVERY SINGLE `C*` component listed in the assigned subsystem(s). NEVER merge two `C*` components back into a single milestone and NEVER skip any component!',
           '2. **STRICTLY AT MOST 1–2 PRIMARY SOURCE FILES PER MILESTONE**: Each milestone implements ONLY that single-responsibility component (e.g., 1 interface + 1 implementation, or 1 standalone module, plus at most 1 build-registration edit when wiring into its subsystem build file).',
-          '3. **EXACT BACKTICK DISCIPLINE**: Inside each milestone block, wrap ONLY this milestone\'s own target source files and already-built lower-layer files in backticks (do NOT wrap future unbuilt filenames in backticks).',
+          "3. **EXACT BACKTICK DISCIPLINE**: Inside each milestone block, wrap ONLY this milestone's own target source files and already-built lower-layer files in backticks (do NOT wrap future unbuilt filenames in backticks).",
           '4. **EXHAUSTIVE PRODUCTION SPEC PER COMPONENT**: Every milestone block MUST contain:',
           '   - Exact permanent files to create/register for this single-responsibility component.',
           '   - Exact public interfaces, internal data/state contracts, and behavioral invariants.',
@@ -1950,7 +2102,11 @@ export async function runAutonomousPipeline(
           const lines = sub.body.split(/\r?\n/);
           const compIdx: number[] = [];
           for (let li = 0; li < lines.length; li++) {
-            if (/^\s*[-*]\s*(?:\*\*)?(?:C|COMP|Component)[_\s-]?\d+\b/i.test(lines[li])) {
+            if (
+              /^\s*[-*]\s*(?:\*\*)?(?:C|COMP|Component)[_\s-]?\d+\b/i.test(
+                lines[li],
+              )
+            ) {
               compIdx.push(li);
             }
           }
@@ -1966,7 +2122,8 @@ export async function runAutonomousPipeline(
           const headerLines = lines.slice(0, compIdx[0]);
           const totalParts = Math.ceil(compIdx.length / maxCompsPerTurn);
           const balancedSize = Math.ceil(compIdx.length / totalParts);
-          const slices: Array<{ label: string; count: number; text: string }> = [];
+          const slices: Array<{ label: string; count: number; text: string }> =
+            [];
           for (let partIdx = 0; partIdx < totalParts; partIdx++) {
             const start = partIdx * balancedSize;
             const end = Math.min(compIdx.length, start + balancedSize);
@@ -1974,7 +2131,10 @@ export async function runAutonomousPipeline(
             const fromLine = compIdx[start];
             const toLine = end < compIdx.length ? compIdx[end] : lines.length;
             const partNum = partIdx + 1;
-            const sliceBody = [...headerLines, ...lines.slice(fromLine, toLine)].join('\n');
+            const sliceBody = [
+              ...headerLines,
+              ...lines.slice(fromLine, toLine),
+            ].join('\n');
             slices.push({
               label: `${sub.id}-part${partNum}of${totalParts}`,
               count: end - start,
@@ -1996,8 +2156,14 @@ export async function runAutonomousPipeline(
           const batchLabel = String(bIdx + 1).padStart(2, '0');
           const batchStageName = `stage1b-milestones-b${batchLabel}`;
           const batchPath = path.join(state.outDir, `${batchStageName}.md`);
-          const batchReadable = path.join(readableDir, `00-${batchStageName}.md`);
-          const batchCompCount = batch.reduce((s, b) => s + b.componentCount, 0);
+          const batchReadable = path.join(
+            readableDir,
+            `00-${batchStageName}.md`,
+          );
+          const batchCompCount = batch.reduce(
+            (s, b) => s + b.componentCount,
+            0,
+          );
 
           await writeLiveStatusDashboard(
             rootDir,
@@ -2009,11 +2175,20 @@ export async function runAutonomousPipeline(
           let batchText = '';
           if (completedBatchSet.has(bIdx) && fsSync.existsSync(batchPath)) {
             batchText = await fs.readFile(batchPath, 'utf8');
-            steer.emit('info', `[AutoPipeline:${batchStageName}] Restored from checkpoint.`);
+            steer.emit(
+              'info',
+              `[AutoPipeline:${batchStageName}] Restored from checkpoint.`,
+            );
           } else {
             // Pack subsystems in this batch into <=14-component append-only turns on the shared KV session
-            const rawSlices = batch.flatMap((sub) => splitSubsystemForTurn(sub, 14));
-            const turnGroups: Array<{ label: string; count: number; texts: string[] }> = [];
+            const rawSlices = batch.flatMap((sub) =>
+              splitSubsystemForTurn(sub, 14),
+            );
+            const turnGroups: Array<{
+              label: string;
+              count: number;
+              texts: string[];
+            }> = [];
             for (const sl of rawSlices) {
               const prev = turnGroups[turnGroups.length - 1];
               if (prev && prev.count + sl.count <= 14) {
@@ -2021,7 +2196,11 @@ export async function runAutonomousPipeline(
                 prev.count += sl.count;
                 prev.texts.push(sl.text);
               } else {
-                turnGroups.push({ label: sl.label, count: sl.count, texts: [sl.text] });
+                turnGroups.push({
+                  label: sl.label,
+                  count: sl.count,
+                  texts: [sl.text],
+                });
               }
             }
 
@@ -2034,7 +2213,10 @@ export async function runAutonomousPipeline(
                 turnGroups.length === 1
                   ? batchStageName
                   : `${batchStageName}-p${tIdx + 1}`;
-              const turnFilePath = path.join(state.outDir, `${turnStageName}.md`);
+              const turnFilePath = path.join(
+                state.outDir,
+                `${turnStageName}.md`,
+              );
               const turnReadable =
                 turnGroups.length === 1
                   ? batchReadable
@@ -2042,7 +2224,10 @@ export async function runAutonomousPipeline(
 
               // Resume-friendly sub-turn checkpoint: skip sub-turn if already completed cleanly on disk
               if (fsSync.existsSync(turnFilePath)) {
-                const existingTurnText = await fs.readFile(turnFilePath, 'utf8');
+                const existingTurnText = await fs.readFile(
+                  turnFilePath,
+                  'utf8',
+                );
                 const existingParsed = parseMilestones(existingTurnText);
                 if (existingParsed.length >= tg.count) {
                   steer.emit(
@@ -2056,7 +2241,10 @@ export async function runAutonomousPipeline(
               }
 
               // Reset append-only session ONLY if approaching 550K tokens (keeps 85%-95% cache hit across all turns!)
-              if (stage1bTurns.length > 0 && stage1bLastPromptTokens >= 550_000) {
+              if (
+                stage1bTurns.length > 0 &&
+                stage1bLastPromptTokens >= 550_000
+              ) {
                 stage1bTurns = [];
                 stage1bLastPromptTokens = 0;
               }
@@ -2128,7 +2316,9 @@ export async function runAutonomousPipeline(
               await fs.writeFile(batchReadable, batchText, 'utf8');
             }
             completedBatchSet.add(bIdx);
-            state.stage1bCompletedBatches = [...completedBatchSet].sort((a, b) => a - b);
+            state.stage1bCompletedBatches = [...completedBatchSet].sort(
+              (a, b) => a - b,
+            );
             await savePipelineState(rootDir, state);
           }
 
@@ -2203,6 +2393,7 @@ export async function runAutonomousPipeline(
 
     // ── STAGE 2: Autonomous Multi-Milestone Author AI (PHYSICAL NO-TESTS GUARD) ──
     process.env['GEMINI_AUTHOR_NO_TESTS'] = '1';
+    process.env['GEMINI_AUTHOR_BATCH_MODE'] = '1';
     if (!process.env['GEMINI_DEEP_THINK_PHASES']) {
       process.env['GEMINI_DEEP_THINK_PHASES'] = '2';
     }
@@ -2245,6 +2436,41 @@ export async function runAutonomousPipeline(
     let authorSessionInitialized = false;
     let milestonesInCurrentEpoch = 0;
     let pendingToolResponseParts: Part[] = [];
+    let interruptedAuthorRequest:
+      | (InterruptedAuthorRequest & { passId: string })
+      | undefined;
+    if (params.resumeFromState) {
+      const nextMilestone = state.milestones.find(
+        (milestone) => !state.completedMilestones.includes(milestone.id),
+      );
+      if (nextMilestone) {
+        const passId = `milestone-${nextMilestone.id}`;
+        const metadata = config
+          .getContentGenerator()
+          .getRequestMetadata?.({ model, contents: [] });
+        if (metadata?.model) {
+          const recovery = await loadInterruptedAuthorRequest({
+            dumpDir: state.dumpDir,
+            passId,
+            provider: metadata.provider,
+            model: metadata.model,
+            thinkingLevel: metadata.thinkingLevel,
+          });
+          if (recovery) {
+            const client = config.getGeminiClient();
+            await client.resetChat();
+            client.setHistory(recovery.history);
+            resetKvSyncWatermark(rootDir);
+            authorSessionInitialized = true;
+            interruptedAuthorRequest = { ...recovery, passId };
+            steer.emit(
+              'info',
+              `[AutoPipeline:RESUME] Restored interrupted ${passId} request ${recovery.callSeq} with ${recovery.history.length} immutable history turns. Completed planning is retained.`,
+            );
+          }
+        }
+      }
+    }
     const EPOCH_MAX_MILESTONES = Math.max(
       2,
       Number(process.env['GEMINI_EPOCH_MAX_MILESTONES'] || '8') || 8,
@@ -2269,7 +2495,11 @@ export async function runAutonomousPipeline(
       } = {},
     ) => {
       const client = config.getGeminiClient();
-      const forceReset = Boolean(opts.forceReset);
+      const recovery =
+        interruptedAuthorRequest?.passId === passId
+          ? interruptedAuthorRequest
+          : undefined;
+      const forceReset = Boolean(opts.forceReset) && !recovery;
       if (forceReset || !authorSessionInitialized) {
         pendingToolResponseParts = [];
         await client.resetChat();
@@ -2277,12 +2507,15 @@ export async function runAutonomousPipeline(
         authorSessionInitialized = true;
         milestonesInCurrentEpoch = 0;
       }
-      const effectiveDeepThink =
-        opts.deepThinkPhases !== undefined
+      const effectiveDeepThink = recovery
+        ? recovery.deepThinkPhases
+        : opts.deepThinkPhases !== undefined
           ? opts.deepThinkPhases
           : Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '2');
       const fusedParts =
-        pendingToolResponseParts.length > 0 ? pendingToolResponseParts : undefined;
+        pendingToolResponseParts.length > 0
+          ? pendingToolResponseParts
+          : undefined;
       let nextPendingParts: Part[] = [];
       steer.emit(
         'stage',
@@ -2295,9 +2528,11 @@ export async function runAutonomousPipeline(
           config,
           settings,
           input: promptText,
+          inputParts: recovery?.pendingParts,
+          initialDeepThinkPhase: recovery?.deepThinkPhase,
           prompt_id: `${prompt_id}-${passId}`,
           externalAbortSignal: stepAc.signal,
-          deepThinkPhasesOverride: opts.deepThinkPhases,
+          deepThinkPhasesOverride: effectiveDeepThink,
           prependParts: fusedParts,
           canEarlyExitOnCleanTools: opts.canEarlyExitOnCleanTools,
           onEarlyExitToolResponses: (parts) => {
@@ -2305,6 +2540,7 @@ export async function runAutonomousPipeline(
           },
         });
         pendingToolResponseParts = nextPendingParts;
+        interruptedAuthorRequest = undefined;
       } catch (err) {
         // If pass was interrupted after chat committed the fused tool response, don't replay stale parts
         const hist = client.getHistory();
@@ -2320,17 +2556,36 @@ export async function runAutonomousPipeline(
     };
 
     const STANDARD_SYSTEM_HEADERS = new Set([
-      'assert.h', 'ctype.h', 'errno.h', 'fcntl.h', 'float.h', 'inttypes.h',
-      'limits.h', 'math.h', 'pthread.h', 'signal.h', 'stdarg.h', 'stdbool.h',
-      'stddef.h', 'stdint.h', 'stdio.h', 'stdlib.h', 'string.h', 'strings.h',
-      'time.h', 'unistd.h', 'windows.h', 'winsock2.h', 'ws2tcpip.h',
+      'assert.h',
+      'ctype.h',
+      'errno.h',
+      'fcntl.h',
+      'float.h',
+      'inttypes.h',
+      'limits.h',
+      'math.h',
+      'pthread.h',
+      'signal.h',
+      'stdarg.h',
+      'stdbool.h',
+      'stddef.h',
+      'stdint.h',
+      'stdio.h',
+      'stdlib.h',
+      'string.h',
+      'strings.h',
+      'time.h',
+      'unistd.h',
+      'windows.h',
+      'winsock2.h',
+      'ws2tcpip.h',
     ]);
 
     const authorRulesBlock = [
       `## MANDATORY AUTHOR EXECUTION RULES`,
       `1. **STRICT BOTTOM-UP FINAL-QUALITY CODE (ZERO DEMO / ZERO THROWAWAY REWRITES)**: Write FINAL, permanent, production-grade code and modular per-subsystem build targets from the bottom up. NEVER write a throwaway demo entry point or temporary simplified build file just to iterate later—each layer builds its own real permanent target cleanly and NEVER rewrites finished lower layers!`,
       `2. **COMPRESSED LOGIC FOR ANALYSIS, RAW SOURCE ONLY ON BACKTRACK**: Analyze existing architecture globally from the High-Density Compressed Logic Representation in context; only load verbatim L2 raw source (via \`read_context_bundle\` / \`batch_ops.reads\` / \`kv_memory\`) for specific files you are directly editing or coupling against.`,
-      `3. **PACED HIGH-DEPTH STREAMING WRITES (1–2 PRIMARY FILES/TURN) + SURGICAL FIXES**: NEVER cram too many files into one generation turn and NEVER pack large files into \`batch_ops({ writes: [...] })\` JSON (it stalls SSE server buffering!). Stream **AT MOST 1–2 primary files per turn** when creating new files or doing full rewrites via exact fences \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (flushed LIVE to disk during streaming). When fixing localized compile/build errors on an already-written file, use the \`replace\` tool for surgical edits instead of re-streaming the entire file from scratch! Then run the consolidated module/target build verification command via \`batch_ops({ commands: [...] })\`. ZERO stubs, ZERO TODOs.`,
+      `3. **PACED STREAMING WRITES AND BATCHED SURGICAL FIXES**: Stream at most 1–2 primary files through exact \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` fences. For localized fixes and build registration, use \`batch_ops({ replacements: [{file_path, old_string, new_string}], commands: [...] })\` so the precise edits and real build run in one call. Batch all required raw reads in \`batch_ops.reads\`. Standalone reads, shell calls, edits, and task-title updates are unavailable in Author mode. Report status in ordinary response text without a tool call. ZERO stubs or TODOs.`,
       `4. **STRICT SEPARATION OF DUTIES (NO TESTS)**: You are PHYSICALLY FORBIDDEN from writing test/spec/verify files (\`GEMINI_AUTHOR_NO_TESTS=1\`).`,
       `5. **ANTI-DEMO PRODUCTION DEPTH & HIGH LOGIC DENSITY (ZERO SHALLOW SKETCHES, ZERO BOILERPLATE PADDING)**: Every single file in this component MUST be a genuine, battle-tested production engineering implementation—NEVER a minimal toy/textbook wrapper, simplified homework sketch, or compressed happy-path approximation. Before writing code, exhaustively plan EVERY file's complete capabilities (\`C1..Cm\`), internal data structures, state machines, hot/cold paths, lifecycle/reclamation/eviction policies, concurrency/isolation strategy, observability, and every boundary condition (\`E1..Ek\`), then implement 100% of that locked plan faithfully with ZERO silent simplification. Eliminate repetitive low-density boilerplate (e.g., duplicated long switch/if-else lookup ladders or copy-pasted wrappers) using compact data-driven tables, declarative mappings, or macro/template tables.`,
       `6. **CONSOLIDATED REAL BUILD & CLEANLINESS GATE (ZERO EXTRA CHECK TURNS)**: Chain this layer's real compilation/build command AND any static cleanliness verification (e.g. zero-TODO check) into **ONE single \`batch_ops({ commands: [...] })\` call**—NEVER emit a separate tiny follow-up turn just to run grep or re-check build! Resolve all errors before finishing this milestone.`,
@@ -2339,7 +2594,10 @@ export async function runAutonomousPipeline(
     for (let idx = 0; idx < state.milestones.length; idx++) {
       const ms = state.milestones[idx];
       if (state.completedMilestones.includes(ms.id)) {
-        steer.emit('info', `[AutoPipeline:stage2] Skipping completed milestone ${ms.id} (from checkpoint).`);
+        steer.emit(
+          'info',
+          `[AutoPipeline:stage2] Skipping completed milestone ${ms.id} (from checkpoint).`,
+        );
         continue;
       }
 
@@ -2360,7 +2618,10 @@ export async function runAutonomousPipeline(
         milestonesInCurrentEpoch >= EPOCH_MAX_MILESTONES ||
         lastPromptTokens >= EPOCH_PROMPT_TOKEN_THRESHOLD;
 
-      if (shouldStartCleanEpoch && (authorSessionInitialized || state.completedMilestones.length > 0)) {
+      if (
+        shouldStartCleanEpoch &&
+        (authorSessionInitialized || state.completedMilestones.length > 0)
+      ) {
         steer.emit(
           'stage',
           `[AutoPipeline:stage2:EPOCH] Batch-compiling uncompiled repo files into L1 Compressed Logic Representation before ${ms.id} (epochMilestones=${milestonesInCurrentEpoch}, promptTokens=${lastPromptTokens})...`,
@@ -2376,7 +2637,10 @@ export async function runAutonomousPipeline(
           minBytesToInvokeLlm: 1,
           minFilesToInvokeLlm: 1,
         });
-        latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+        latestIrStats = await materializeCompressedIrMirror(
+          rootDir,
+          state.outDir,
+        );
       }
 
       const extractPriorityHintsFromMilestone = (body: string): string[] => {
@@ -2390,7 +2654,9 @@ export async function runAutonomousPipeline(
         return [...hints];
       };
 
-      const buildAuthorPromptForMilestone = async (freshEpoch: boolean): Promise<string> => {
+      const buildAuthorPromptForMilestone = async (
+        freshEpoch: boolean,
+      ): Promise<string> => {
         if (freshEpoch) {
           const curSnap = await buildCompressedWorkspaceSnapshot(
             rootDir,
@@ -2430,18 +2696,25 @@ export async function runAutonomousPipeline(
         ].join('\n');
       };
 
-      let authorPrompt = await buildAuthorPromptForMilestone(shouldStartCleanEpoch);
+      let authorPrompt = await buildAuthorPromptForMilestone(
+        shouldStartCleanEpoch,
+      );
 
       const filesBeforeSet = new Set(
-        (await listWorkspaceSourceFiles(rootDir)).map((p) => p.replaceAll('\\', '/')),
+        (await listWorkspaceSourceFiles(rootDir)).map((p) =>
+          p.replaceAll('\\', '/'),
+        ),
       );
 
       // Deterministic Milestone Completion Gate (defined BEFORE execution so ZeroWasteGate
       // can skip redundant trailing summary turns immediately upon clean exit=0 build!).
-      const checkMilestoneGate = async (): Promise<{ ok: boolean; reasons: string[] }> => {
+      const checkMilestoneGate = async (): Promise<{
+        ok: boolean;
+        reasons: string[];
+      }> => {
         const reasons: string[] = [];
-        const currentFiles = (await listWorkspaceSourceFiles(rootDir)).map((p) =>
-          p.replaceAll('\\', '/'),
+        const currentFiles = (await listWorkspaceSourceFiles(rootDir)).map(
+          (p) => p.replaceAll('\\', '/'),
         );
         const relSet = new Set(currentFiles.map((p) => p.toLowerCase()));
         const basenames = new Set(
@@ -2562,7 +2835,8 @@ export async function runAutonomousPipeline(
               'steer',
               `[AutoPipeline:stage2:${ms.id}] Interrupted by Alt+M -> applying immediate course-correction now...`,
             );
-            const chatEmpty = config.getGeminiClient().getHistory().length === 0;
+            const chatEmpty =
+              config.getGeminiClient().getHistory().length === 0;
             authorPrompt = `${await buildAuthorPromptForMilestone(chatEmpty)}\n\n# IMMEDIATE USER COURSE-CORRECTION (APPLY NOW)\n${err.steerMessage}\nApply this correction cleanly across the active component and re-verify compilation.`;
             nextPassForceReset = chatEmpty;
             nextPassDeepThink = 0;
@@ -2602,10 +2876,14 @@ export async function runAutonomousPipeline(
           ``,
           `Complete EVERY missing file for ${ms.id} right now via \`<<<WRITE_FILE: relative/path >>> ... <<<END_WRITE_FILE: relative/path >>>\` (do NOT re-emit already completed files unless fixing a compile error), then compile the required target(s) using the local compiler (on Windows host use \`wsl -e bash -lc "cd <wsl_root> && ..."\`) until all artifacts exist under \`build/\` with ZERO errors.`,
         ].join('\n');
-        await runAuthorPass(`milestone-${ms.id}-remediate-${retry}`, remediationPrompt, {
-          deepThinkPhases: 0,
-          canEarlyExitOnCleanTools: canEarlyExitMilestone,
-        });
+        await runAuthorPass(
+          `milestone-${ms.id}-remediate-${retry}`,
+          remediationPrompt,
+          {
+            deepThinkPhases: 0,
+            canEarlyExitOnCleanTools: canEarlyExitMilestone,
+          },
+        );
         gate = await checkMilestoneGate();
       }
       if (!gate.ok) {
@@ -2622,10 +2900,15 @@ export async function runAutonomousPipeline(
       // milestone (0 API calls) so humans can inspect progress in real time, while
       // batching LLM Semantic Dense-IR compilation strictly at Epoch boundaries (every
       // ~5 milestones / ~200-260KB) to avoid redundant uncached per-milestone calls!
-      latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+      latestIrStats = await materializeCompressedIrMirror(
+        rootDir,
+        state.outDir,
+      );
       const irRatio =
         latestIrStats.totalIrBytes > 0
-          ? (latestIrStats.totalRawBytes / latestIrStats.totalIrBytes).toFixed(2)
+          ? (latestIrStats.totalRawBytes / latestIrStats.totalIrBytes).toFixed(
+              2,
+            )
           : '1.00';
       steer.emit(
         'info',
@@ -2667,7 +2950,10 @@ export async function runAutonomousPipeline(
           steer,
           minBytesToInvokeLlm: 8_000,
         });
-        latestIrStats = await materializeCompressedIrMirror(rootDir, state.outDir);
+        latestIrStats = await materializeCompressedIrMirror(
+          rootDir,
+          state.outDir,
+        );
         afterSnap = await buildCompressedWorkspaceSnapshot(rootDir, 'AFTER');
         await fs.writeFile(
           path.join(state.outDir, `after-dense-ir-r${round}.md`),
@@ -2708,7 +2994,10 @@ export async function runAutonomousPipeline(
             outDir: state.outDir,
             traceFile: state.traceFile,
             steer,
-            readablePath: path.join(readableDir, `90-stage3-cleanroom-review-r${round}.md`),
+            readablePath: path.join(
+              readableDir,
+              `90-stage3-cleanroom-review-r${round}.md`,
+            ),
           });
           reviewText = r.text;
         } catch (err) {
@@ -2723,7 +3012,9 @@ export async function runAutonomousPipeline(
         }
 
         const verdictMatch = reviewText.match(/REVIEW_VERDICT:\s*(PASS|FAIL)/i);
-        state.reviewVerdict = verdictMatch ? verdictMatch[1].toUpperCase() : 'FAIL';
+        state.reviewVerdict = verdictMatch
+          ? verdictMatch[1].toUpperCase()
+          : 'FAIL';
         steer.emit(
           'stage',
           `[AutoPipeline:stage3:r${round}] REVIEW_VERDICT: ${state.reviewVerdict}`,
@@ -2804,7 +3095,10 @@ export async function runAutonomousPipeline(
             outDir: state.outDir,
             traceFile: state.traceFile,
             steer,
-            readablePath: path.join(readableDir, '95-stage4-formal-verify-ir.md'),
+            readablePath: path.join(
+              readableDir,
+              '95-stage4-formal-verify-ir.md',
+            ),
           });
           stage4Text = s4.text;
           state.stage4Done = true;
@@ -2862,7 +3156,10 @@ export async function runAutonomousPipeline(
         traceFile: state.traceFile,
         steer,
         maxContinuations: 4,
-        readablePath: path.join(readableDir, '98-stage5-formal-verify-codegen.md'),
+        readablePath: path.join(
+          readableDir,
+          '98-stage5-formal-verify-codegen.md',
+        ),
       });
       const mat = materializeVerifyFiles(s5.text, verifyDir);
       steer.emit(
@@ -2907,11 +3204,37 @@ export async function runAutonomousPipeline(
         'stage',
         `[AutoPipeline:stage5:r${vRound}] Executing live formal verification (${pythonExe})...`,
       );
-      const execRes = spawnSync(pythonExe, [entryPy], {
-        cwd: rootDir,
-        env: { ...process.env, VERIFY_OUT_DIR: verifyOutDir },
-        encoding: 'utf8',
-        maxBuffer: 50 * 1024 * 1024,
+      // Keep the workspace lock heartbeat alive during long verification runs.
+      const execRes = await new Promise<{
+        status: number;
+        stdout: string;
+        stderr: string;
+      }>((resolve) => {
+        const env = {
+          ...process.env,
+          VERIFY_OUT_DIR: verifyOutDir,
+        };
+        execFile(
+          pythonExe,
+          ['-B', entryPy],
+          {
+            cwd: rootDir,
+            env,
+            windowsHide: true,
+            encoding: 'utf8',
+            maxBuffer: 50 * 1024 * 1024,
+          },
+          (error, stdout, stderr) =>
+            resolve({
+              status: !error
+                ? 0
+                : typeof error.code === 'number'
+                  ? error.code
+                  : 1,
+              stdout,
+              stderr: stderr || error?.message || '',
+            }),
+        ).stdin?.end();
       });
       verifyExit = execRes.status ?? 1;
       verifyOutput = `${execRes.stdout || ''}\n${execRes.stderr || ''}`.trim();
@@ -2981,7 +3304,11 @@ export async function runAutonomousPipeline(
     steer.isRunning = false;
     if (prevNoTests === undefined) delete process.env['GEMINI_AUTHOR_NO_TESTS'];
     else process.env['GEMINI_AUTHOR_NO_TESTS'] = prevNoTests;
-    if (prevDeepThink === undefined) delete process.env['GEMINI_DEEP_THINK_PHASES'];
+    if (prevBatchMode === undefined)
+      delete process.env['GEMINI_AUTHOR_BATCH_MODE'];
+    else process.env['GEMINI_AUTHOR_BATCH_MODE'] = prevBatchMode;
+    if (prevDeepThink === undefined)
+      delete process.env['GEMINI_DEEP_THINK_PHASES'];
     else process.env['GEMINI_DEEP_THINK_PHASES'] = prevDeepThink;
   }
 }

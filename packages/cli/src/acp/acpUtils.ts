@@ -22,6 +22,8 @@ import {
   PREVIEW_GEMINI_FLASH_LITE_MODEL,
   getDisplayString,
   AuthType,
+  resolveAuthType,
+  resolveOpenAIModel,
   ToolConfirmationOutcome,
   getAutoModelDescription,
 } from '@google/gemini-cli-core';
@@ -307,6 +309,27 @@ export function buildAvailableModels(
   currentModelId: string;
 } {
   const preferredModel = config.getModel() || GEMINI_MODEL_ALIAS_AUTO;
+  if (
+    resolveAuthType(
+      settings.merged.security?.auth?.selectedType ??
+        config.getContentGeneratorConfig?.()?.authType,
+    ) === AuthType.USE_OPENAI
+  ) {
+    const model = resolveOpenAIModel(
+      preferredModel,
+      process.env['OPENAI_MODEL'],
+    );
+    return {
+      availableModels: [
+        {
+          modelId: model,
+          name: model,
+          description: 'Configured OpenAI Responses API model.',
+        },
+      ],
+      currentModelId: model,
+    };
+  }
   const shouldShowPreviewModels = config.getHasAccessToPreviewModel();
   const useGemini31 = config.getGemini31LaunchedSync?.() ?? false;
   const useLatestFlash = config.hasLatestFlashGAAccess?.() ?? false;

@@ -184,6 +184,7 @@ describe('runNonInteractive', () => {
       getMaxSessionTurns: vi.fn().mockReturnValue(10),
       getSessionId: vi.fn().mockReturnValue('test-session-id'),
       getProjectRoot: vi.fn().mockReturnValue('/test/project'),
+      getTargetDir: vi.fn().mockReturnValue('/test/project'),
       storage: {
         getProjectTempDir: vi.fn().mockReturnValue('/test/project/.gemini/tmp'),
       },
@@ -274,6 +275,61 @@ describe('runNonInteractive', () => {
     expect(getWrittenOutput()).toBe('Hello World\n');
     // Note: Telemetry shutdown is now handled in runExitCleanup() in cleanup.ts
     // so we no longer expect shutdownTelemetry to be called directly here
+  });
+
+  it('sends recovered pending parts unchanged without reparsing the synthetic display input', async () => {
+    const { handleAtCommand } = await import(
+      './ui/hooks/atCommandProcessor.js'
+    );
+    vi.mocked(handleAtCommand).mockClear();
+    const parts: Part[] = [
+      {
+        functionResponse: {
+          id: 'call_existing',
+          name: 'read_file',
+          response: { output: 'Exact completed tool result.' },
+        },
+      },
+      { text: 'Resume the interrupted execution stage.' },
+    ];
+    mockGeminiClient.sendMessageStream.mockReturnValue(
+      createStreamFromEvents([
+        { type: GeminiEventType.Content, value: 'Recovered.' },
+        {
+          type: GeminiEventType.Finished,
+          value: { reason: undefined, usageMetadata: { totalTokenCount: 10 } },
+        },
+      ]),
+    );
+    await runNonInteractive({
+      config: mockConfig,
+      settings: mockSettings,
+      input: 'Synthetic display input @unexpanded',
+      inputParts: parts,
+      deepThinkPhasesOverride: 0,
+      prompt_id: 'recovered-prompt',
+    });
+    expect(mockGeminiClient.sendMessageStream.mock.calls[0][0]).toBe(parts);
+    expect(handleAtCommand).not.toHaveBeenCalled();
+    expect(getWrittenOutput()).toBe('Recovered.\n');
+  });
+
+  it('resumes phase 2 without reappending phase 1 and advances to execution afterward', async () => {
+    const pending: Part[] = [{ text: '[DEEP-THINK CONTINUATION PHASE 2/2 — REVIEW]\nRetain this exact pending request.' }];
+    mockGeminiClient.sendMessageStream
+      .mockReturnValueOnce(createStreamFromEvents([
+        { type: GeminiEventType.Content, value: 'Locked review.' },
+        { type: GeminiEventType.Finished, value: { reason: undefined, usageMetadata: { totalTokenCount: 10 } } },
+      ]))
+      .mockReturnValueOnce(createStreamFromEvents([
+        { type: GeminiEventType.Content, value: 'Execution done.' },
+        { type: GeminiEventType.Finished, value: { reason: undefined, usageMetadata: { totalTokenCount: 10 } } },
+      ]));
+    await runNonInteractive({ config: mockConfig, settings: mockSettings, input: 'Recovered author pass', inputParts: pending, deepThinkPhasesOverride: 2, initialDeepThinkPhase: 2, prompt_id: 'recovered-phase2' });
+    expect(mockGeminiClient.sendMessageStream).toHaveBeenCalledTimes(2);
+    expect(mockGeminiClient.sendMessageStream.mock.calls[0][0]).toBe(pending);
+    expect(mockGeminiClient.sendMessageStream.mock.calls[1][0][0].text).toContain('[EXECUTION PHASE');
+    expect(getWrittenOutput()).toBe('Locked review.Execution done.\n');
   });
 
   it('should register activity logger when GEMINI_CLI_ACTIVITY_LOG_TARGET is set', async () => {

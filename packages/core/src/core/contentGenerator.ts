@@ -32,11 +32,34 @@ import { getVersion, resolveModel } from '../../index.js';
 import type { LlmRole } from '../telemetry/llmRole.js';
 import { ModelMappingContentGenerator } from './modelMappingContentGenerator.js';
 import { getBackendModelMappings } from '../config/models.js';
+import { OpenAIContentGenerator } from './openaiContentGenerator.js';
+import {
+  getOpenAIPersistentMode,
+  parseOpenAIOutputLimit,
+  resolveOpenAIModel,
+  parseOpenAICacheTtl,
+  parseOpenAIServiceTier,
+  parseOpenAICacheGuard,
+} from './openaiConfig.js';
+
+export interface ContentGenerationMetadata {
+  provider: 'openai' | 'gemini';
+  model?: string;
+  thinkingLevel?: string;
+  endpoint?: string;
+  wireReasoningEffort?: string;
+  persistentMode?: string;
+  serviceTier?: string;
+  cacheTtlSeconds?: number;
+}
 
 /**
  * Interface abstracting the core functionalities for generating content and counting tokens.
  */
 export interface ContentGenerator {
+  getRequestMetadata?(
+    request?: GenerateContentParameters,
+  ): ContentGenerationMetadata;
   generateContent(
     request: GenerateContentParameters,
     userPromptId: string,
@@ -67,6 +90,7 @@ export enum AuthType {
   LEGACY_CLOUD_SHELL = 'cloud-shell',
   COMPUTE_ADC = 'compute-default-credentials',
   GATEWAY = 'gateway',
+  USE_OPENAI = 'openai-api-key',
 }
 
 /**
@@ -77,7 +101,25 @@ export enum AuthType {
  * 2. GOOGLE_GENAI_USE_VERTEXAI=true -> USE_VERTEX_AI
  * 3. GEMINI_API_KEY -> USE_GEMINI
  */
+export function getExplicitAuthTypeFromEnv(): AuthType | undefined {
+  const provider = process.env['GEMINI_CLI_PROVIDER']?.trim().toLowerCase();
+  if (provider === 'openai' || provider === 'gpt') return AuthType.USE_OPENAI;
+  if (provider === 'gemini')
+    return process.env['GOOGLE_GEMINI_BASE_URL']
+      ? AuthType.GATEWAY
+      : AuthType.USE_GEMINI;
+  if (provider)
+    throw new Error('GEMINI_CLI_PROVIDER must be openai or gemini.');
+  return undefined;
+}
+
+export function resolveAuthType(configured?: AuthType): AuthType | undefined {
+  return getExplicitAuthTypeFromEnv() || configured || getAuthTypeFromEnv();
+}
+
 export function getAuthTypeFromEnv(): AuthType | undefined {
+  const explicit = getExplicitAuthTypeFromEnv();
+  if (explicit) return explicit;
   if (process.env['GOOGLE_GENAI_USE_GCA'] === 'true') {
     return AuthType.LOGIN_WITH_GOOGLE;
   }
@@ -90,6 +132,7 @@ export function getAuthTypeFromEnv(): AuthType | undefined {
   if (process.env['GEMINI_API_KEY']) {
     return AuthType.USE_GEMINI;
   }
+  if (process.env['OPENAI_API_KEY']) return AuthType.USE_OPENAI;
   if (
     process.env['CLOUD_SHELL'] === 'true' ||
     process.env['GEMINI_CLI_USE_COMPUTE_ADC'] === 'true'
@@ -107,6 +150,13 @@ export type ContentGeneratorConfig = {
   baseUrl?: string;
   customHeaders?: Record<string, string>;
   vertexAiRouting?: VertexAiRoutingConfig;
+  openaiModel?: string;
+  openaiReasoningEffort?: string;
+  openaiPersistentMode?: 'codex' | 'native' | 'effort';
+  openaiMaxOutputTokens?: number;
+  openaiServiceTier?: string;
+  openaiPromptCacheTtl?: '30m' | '12h';
+  openaiCacheGuard?: 'warn' | 'pause';
 };
 
 export type VertexAiRequestType = 'dedicated' | 'shared';
@@ -177,6 +227,35 @@ export async function createContentGeneratorConfig(
     return process.env[key];
   };
 
+  if (authType === AuthType.USE_OPENAI) {
+    contentGeneratorConfig.apiKey =
+      apiKey || getEnv('OPENAI_API_KEY') || undefined;
+    contentGeneratorConfig.baseUrl =
+      baseUrl || getEnv('OPENAI_BASE_URL') || 'https://api.openai.com/v1';
+    contentGeneratorConfig.openaiModel = resolveOpenAIModel(
+      config?.getModel() || '',
+      getEnv('OPENAI_MODEL'),
+    );
+    contentGeneratorConfig.openaiReasoningEffort =
+      getEnv('OPENAI_REASONING_EFFORT') || 'high';
+    contentGeneratorConfig.openaiPersistentMode = getOpenAIPersistentMode(
+      getEnv('OPENAI_PERSISTENT_MODE'),
+    );
+    contentGeneratorConfig.openaiMaxOutputTokens = parseOpenAIOutputLimit(
+      getEnv('OPENAI_MAX_OUTPUT_TOKENS'),
+    );
+    contentGeneratorConfig.openaiServiceTier = parseOpenAIServiceTier(
+      getEnv('OPENAI_SERVICE_TIER'),
+    );
+    contentGeneratorConfig.openaiPromptCacheTtl = parseOpenAICacheTtl(
+      getEnv('OPENAI_PROMPT_CACHE_TTL'),
+    );
+    contentGeneratorConfig.openaiCacheGuard = parseOpenAICacheGuard(
+      getEnv('OPENAI_CACHE_GUARD'),
+    );
+    return contentGeneratorConfig;
+  }
+
   // If we are using Google auth or we are in Cloud Shell, there is nothing else to validate for now.
   // Return before touching the API-key keychain: on Linux without a Secret Service
   // (WSL/SSH/Docker/CI) keytar can block indefinitely on its functional probe.
@@ -245,6 +324,29 @@ export async function createContentGenerator(
         gcConfig.fakeResponses,
       );
       return new LoggingContentGenerator(fakeGenerator, gcConfig);
+    }
+    if (config.authType === AuthType.USE_OPENAI) {
+      const version = await getVersion();
+      return new LoggingContentGenerator(
+        new OpenAIContentGenerator({
+          apiKey: config.apiKey || '',
+          baseUrl: config.baseUrl,
+          model: config.openaiModel || gcConfig.getModel(),
+          reasoningEffort: config.openaiReasoningEffort,
+          persistentMode: config.openaiPersistentMode,
+          maxOutputTokens: config.openaiMaxOutputTokens,
+          serviceTier: config.openaiServiceTier,
+          promptCacheTtl: config.openaiPromptCacheTtl,
+          cacheGuard: config.openaiCacheGuard,
+          proxy: config.proxy,
+          headers: {
+            'User-Agent': `GeminiCLI/${version} (${process.platform}; ${process.arch}; openai)`,
+            ...parseCustomHeaders(process.env['GEMINI_CLI_CUSTOM_HEADERS']),
+            ...config.customHeaders,
+          },
+        }),
+        gcConfig,
+      );
     }
     const version = await getVersion();
     const model = resolveModel(

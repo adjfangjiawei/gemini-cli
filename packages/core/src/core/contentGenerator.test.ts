@@ -10,6 +10,7 @@ import {
   AuthType,
   createContentGeneratorConfig,
   getAuthTypeFromEnv,
+  resolveAuthType,
   type ContentGenerator,
 } from './contentGenerator.js';
 import { createCodeAssistContentGenerator } from '../code_assist/codeAssist.js';
@@ -51,6 +52,8 @@ const mockConfig = {
 describe('getAuthTypeFromEnv', () => {
   beforeEach(() => {
     vi.stubEnv('GEMINI_API_KEY', '');
+    vi.stubEnv('OPENAI_API_KEY', '');
+    vi.stubEnv('GEMINI_CLI_PROVIDER', '');
   });
 
   afterEach(() => {
@@ -84,6 +87,29 @@ describe('getAuthTypeFromEnv', () => {
 
   it('should return undefined when no matching env variables are set', () => {
     expect(getAuthTypeFromEnv()).toBeUndefined();
+  });
+
+  it('selects the explicit OpenAI provider over a saved Gemini selection', () => {
+    vi.stubEnv('GEMINI_CLI_PROVIDER', 'openai');
+    expect(resolveAuthType(AuthType.GATEWAY)).toBe(AuthType.USE_OPENAI);
+    expect(getAuthTypeFromEnv()).toBe(AuthType.USE_OPENAI);
+  });
+
+  it('keeps the saved provider unless explicitly overridden', () => {
+    vi.stubEnv('OPENAI_API_KEY', 'test-gpt-key');
+    expect(resolveAuthType(AuthType.USE_GEMINI)).toBe(AuthType.USE_GEMINI);
+    expect(resolveAuthType()).toBe(AuthType.USE_OPENAI);
+  });
+
+  it('supports explicit Gemini selection while a GPT key remains configured', () => {
+    vi.stubEnv('OPENAI_API_KEY', 'test-gpt-key');
+    vi.stubEnv('GEMINI_CLI_PROVIDER', 'gemini');
+    expect(resolveAuthType(AuthType.USE_OPENAI)).toBe(AuthType.USE_GEMINI);
+  });
+
+  it('rejects unknown provider names before making requests', () => {
+    vi.stubEnv('GEMINI_CLI_PROVIDER', 'misspelled-provider');
+    expect(() => getAuthTypeFromEnv()).toThrow('GEMINI_CLI_PROVIDER');
   });
 });
 
@@ -1873,5 +1899,26 @@ describe('createContentGeneratorConfig', () => {
     );
     expect(config.apiKey).toBe('');
     expect(config.vertexai).toBe(false);
+  });
+
+  it('configures GPT without accessing the Gemini credential store', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'gpt-environment-key');
+    vi.stubEnv('OPENAI_BASE_URL', 'https://gateway.example/v1');
+    vi.stubEnv('OPENAI_MODEL', 'gpt-6.3-astra');
+    vi.stubEnv('OPENAI_REASONING_EFFORT', 'persistent');
+    vi.stubEnv('OPENAI_PERSISTENT_MODE', 'codex');
+    vi.mocked(loadApiKey).mockClear();
+    const config = await createContentGeneratorConfig(
+      mockConfig,
+      AuthType.USE_OPENAI,
+    );
+    expect(config).toMatchObject({
+      apiKey: 'gpt-environment-key',
+      baseUrl: 'https://gateway.example/v1',
+      openaiModel: 'gpt-6.3-astra',
+      openaiReasoningEffort: 'persistent',
+      openaiPersistentMode: 'codex',
+    });
+    expect(loadApiKey).not.toHaveBeenCalled();
   });
 });

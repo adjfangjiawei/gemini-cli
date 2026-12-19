@@ -6,6 +6,7 @@
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import type { Config } from '../config/config.js';
@@ -18,15 +19,13 @@ import {
   type ToolResult,
   type ExecuteOptions,
 } from './tools.js';
-import {
-  resolveDefensiveToolPath,
-  resolveToRealPath,
-} from '../utils/paths.js';
+import { resolveDefensiveToolPath, resolveToRealPath } from '../utils/paths.js';
 import { resolveActiveWorkspaceDir } from '../utils/pathCorrector.js';
 import { processSingleFileContent } from '../utils/fileUtils.js';
 import { getErrorMessage } from '../utils/errors.js';
 import { filterCommandOutputForContext } from '../utils/contextDensityFilter.js';
 import { BATCH_OPS_TOOL_NAME, BATCH_OPS_DISPLAY_NAME } from './tool-names.js';
+import { ToolErrorType } from './tool-error.js';
 
 export interface BatchReadSpec {
   file_path: string;
@@ -46,17 +45,28 @@ export interface BatchCommandSpec {
   timeout_ms?: number;
 }
 
+export interface BatchReplacementSpec {
+  file_path: string;
+  old_string: string;
+  new_string: string;
+  expected_replacements?: number;
+}
+
 export interface BatchOpsParams {
   reads?: BatchReadSpec[];
   writes?: BatchWriteSpec[];
   commands?: BatchCommandSpec[];
+  replacements?: BatchReplacementSpec[];
   parallel_commands?: boolean;
 }
 
 const MAX_BATCH_CMD_OUTPUT_CHARS = 2_000_000;
 const DEFAULT_CMD_TIMEOUT_MS = 300_000;
 
-function resolveWorkspacePath(config: Config, rawPath: string): {
+function resolveWorkspacePath(
+  config: Config,
+  rawPath: string,
+): {
   resolved: string;
   targetDir: string;
 } {
@@ -197,7 +207,8 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
     const r = this.params.reads?.length ?? 0;
     const w = this.params.writes?.length ?? 0;
     const c = this.params.commands?.length ?? 0;
-    return `batch_ops(reads=${r}, writes=${w}, commands=${c})`;
+    const e = this.params.replacements?.length ?? 0;
+    return `batch_ops(reads=${r}, writes=${w}, replacements=${e}, commands=${c})`;
   }
 
   override toolLocations(): ToolLocation[] {
@@ -210,6 +221,11 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
       const { resolved } = resolveWorkspacePath(this.config, w.file_path);
       locs.push({ path: resolved });
     }
+    for (const edit of this.params.replacements ?? []) {
+      locs.push({
+        path: resolveWorkspacePath(this.config, edit.file_path).resolved,
+      });
+    }
     return locs;
   }
 
@@ -219,6 +235,19 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
     const writes = this.params.writes ?? [];
     const commands = this.params.commands ?? [];
     let errorCount = 0;
+    const result = (): ToolResult => ({
+      llmContent:
+        sections.join('\n\n') || 'batch_ops completed with no operations.',
+      returnDisplay: `${this.getDescription()} -> ${errorCount === 0 ? 'OK' : `${errorCount} error(s)`}`,
+      ...(errorCount
+        ? {
+            error: {
+              type: ToolErrorType.EXECUTION_FAILED,
+              message: `batch_ops encountered ${errorCount} error(s). Inspect the preserved operation results.`,
+            },
+          }
+        : {}),
+    });
 
     // 1. Concurrent reads
     if (reads.length > 0) {
@@ -248,13 +277,20 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
             typeof res.llmContent === 'string'
               ? res.llmContent
               : JSON.stringify(res.llmContent);
-          const rangeTag = res.isTruncated && res.linesShown
-            ? ` (lines ${res.linesShown[0]}-${res.linesShown[1]} of ${res.originalLineCount})`
-            : '';
+          const rangeTag =
+            res.isTruncated && res.linesShown
+              ? ` (lines ${res.linesShown[0]}-${res.linesShown[1]} of ${res.originalLineCount})`
+              : '';
           return `=== FILE: ${spec.file_path}${rangeTag} ===\n${body}`;
         }),
       );
       sections.push(readResults.join('\n\n'));
+    }
+    if (errorCount) {
+      sections.push(
+        'Batch stopped after read errors. No file mutations or commands ran.',
+      );
+      return result();
     }
 
     // 2. Writes (parallel for distinct paths, sequential if duplicate path)
@@ -304,7 +340,75 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
             return out;
           })()
         : await Promise.all(writes.map(doWrite));
-      sections.push(`=== BATCH WRITES (${writes.length}) ===\n${writeResults.join('\n')}`);
+      sections.push(
+        `=== BATCH WRITES (${writes.length}) ===\n${writeResults.join('\n')}`,
+      );
+    }
+    if (errorCount) {
+      sections.push(
+        'Batch stopped after write errors. Remaining replacements and commands did not run.',
+      );
+      return result();
+    }
+
+    // Exact replacements run in declaration order, including repeated paths.
+    // Each replacement is an atomic file publication. A failed precondition
+    // leaves that file unchanged and prevents a build against stale content.
+    for (const edit of this.params.replacements ?? []) {
+      let temporary: string | undefined;
+      try {
+        if (options.abortSignal.aborted)
+          throw new Error('Operation cancelled.');
+        const { resolved } = resolveWorkspacePath(this.config, edit.file_path);
+        const accessError = this.config.validatePathAccess(resolved, 'write');
+        if (accessError) throw new Error(accessError);
+        if (
+          process.env['GEMINI_AUTHOR_NO_TESTS'] === '1' &&
+          /(?:^|[\\/])(?:tests?|__tests__|__specs__|formal[_-]?verify)(?:[\\/]|$)|(?:\.test\.|\.spec\.|_test\.|_verify\.|(?:^|[\\/])test_[^\\/]+\.)/i.test(
+            resolved,
+          )
+        ) {
+          throw new Error(
+            'E_AUTHOR_TEST_FORBIDDEN: Author cannot modify test or verification files.',
+          );
+        }
+        const original = await fs.readFile(resolved, 'utf8');
+        const pieces = original.split(edit.old_string);
+        const count = pieces.length - 1;
+        const expected = edit.expected_replacements ?? 1;
+        if (count !== expected)
+          throw new Error(
+            `Expected ${expected} exact occurrence(s), found ${count}. File unchanged.`,
+          );
+        const mode = (await fs.stat(resolved)).mode;
+        temporary = `${resolved}.tmp.${process.pid}.${crypto.randomUUID()}`;
+        await fs.writeFile(temporary, pieces.join(edit.new_string), {
+          encoding: 'utf8',
+          mode,
+        });
+        if ((await fs.readFile(resolved, 'utf8')) !== original)
+          throw new Error(
+            'File changed while preparing replacement. File unchanged by this operation.',
+          );
+        if (options.abortSignal.aborted)
+          throw new Error('Operation cancelled.');
+        await fs.rename(temporary, resolved);
+        temporary = undefined;
+        sections.push(
+          `REPLACED ${edit.file_path} (${count} exact occurrence(s))`,
+        );
+      } catch (error) {
+        errorCount++;
+        sections.push(
+          `REPLACE ERROR ${edit.file_path}: ${getErrorMessage(error)}`,
+        );
+        sections.push(
+          'Remaining replacements and commands did not run. Earlier successful operations remain applied.',
+        );
+        return result();
+      } finally {
+        if (temporary) await fs.rm(temporary, { force: true }).catch(() => {});
+      }
     }
 
     // 3. Shell commands (sequential pipeline by default, or concurrent when parallel_commands=true)
@@ -363,19 +467,12 @@ class BatchOpsToolInvocation extends BaseToolInvocation<
       }
     }
 
-    const llmContent =
-      sections.join('\n\n') || 'batch_ops completed with no operations.';
-    const summary = `${this.getDescription()} -> ${errorCount === 0 ? 'OK' : `${errorCount} error(s)`}`;
-
-    return {
-      llmContent,
-      returnDisplay: summary,
-    };
+    return result();
   }
 }
 
 const BATCH_OPS_DESCRIPTION =
-  'High-throughput composite batch tool that executes multiple file reads (in parallel), multiple file writes (in parallel for distinct paths), and multiple shell commands (sequential pipeline by default, or parallel when parallel_commands=true) in a SINGLE API round-trip. Use this to ingest 10-50 files at once, write multiple related files in one shot, or chain build/test/audit command pipelines without wasting API turns.';
+  'Composite batch tool for reads, file writes, exact surgical replacements, and build or inspection commands in one API round-trip. Execution order is reads, writes, replacements, then commands. Use replacements with old_string/new_string to combine localized edits and their build verification. A failed file operation stops later operations. Stream large source files with WRITE_FILE fences.';
 
 const BATCH_OPS_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -417,8 +514,7 @@ const BATCH_OPS_SCHEMA: Record<string, unknown> = {
           },
           content: {
             type: 'string',
-            description:
-              'Complete file content (never truncate or omit code).',
+            description: 'Complete file content (never truncate or omit code).',
           },
         },
         required: ['file_path', 'content'],
@@ -450,6 +546,29 @@ const BATCH_OPS_SCHEMA: Record<string, unknown> = {
           },
         },
         required: ['command'],
+      },
+    },
+    replacements: {
+      type: 'array',
+      description:
+        'Exact surgical edits applied sequentially after writes and before commands. An occurrence mismatch leaves that file unchanged and stops the remaining batch.',
+      items: {
+        type: 'object',
+        properties: {
+          file_path: { type: 'string', description: 'Existing file to edit.' },
+          old_string: {
+            type: 'string',
+            minLength: 1,
+            description: 'Exact original text, including whitespace.',
+          },
+          new_string: { type: 'string', description: 'Replacement text.' },
+          expected_replacements: {
+            type: 'integer',
+            minimum: 1,
+            description: 'Required exact occurrence count, defaults to 1.',
+          },
+        },
+        required: ['file_path', 'old_string', 'new_string'],
       },
     },
     parallel_commands: {
@@ -488,10 +607,33 @@ export class BatchOpsTool extends BaseDeclarativeTool<
     const total =
       (params.reads?.length ?? 0) +
       (params.writes?.length ?? 0) +
+      (params.replacements?.length ?? 0) +
       (params.commands?.length ?? 0);
     if (total === 0) {
-      return 'batch_ops requires at least one entry in reads, writes, or commands.';
+      return 'batch_ops requires at least one entry in reads, writes, replacements, or commands.';
     }
+    if (
+      process.env['GEMINI_AUTHOR_BATCH_MODE'] === '1' &&
+      !params.reads?.length &&
+      !params.writes?.length &&
+      !params.replacements?.length &&
+      params.commands?.every((spec) =>
+        /^(?:Write-(?:Output|Host)|echo)\s+(?:'[^']*'|"[^"$`]*")\s*;?\s*$/i.test(
+          spec.command.trim(),
+        ),
+      )
+    ) {
+      return 'Status-only shell commands do not advance an Author task. Report status as ordinary text and batch the actual implementation or verification work.';
+    }
+    if (
+      params.replacements?.some(
+        (edit) =>
+          !edit.old_string.length ||
+          !Number.isSafeInteger(edit.expected_replacements ?? 1) ||
+          (edit.expected_replacements ?? 1) < 1,
+      )
+    )
+      return 'Every replacement needs nonempty old_string and a positive integer expected_replacements.';
     return null;
   }
 

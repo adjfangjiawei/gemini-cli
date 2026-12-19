@@ -713,6 +713,30 @@ describe('ToolRegistry', () => {
   });
 
   describe('getFunctionDeclarations', () => {
+    it('replaces standalone Author tools with batch operations while preserving specialized tools', () => {
+      vi.stubEnv('GEMINI_AUTHOR_BATCH_MODE', '1');
+      try {
+        for (const name of [
+          'read_file',
+          'run_shell_command',
+          'replace',
+          'batch_ops',
+          'custom_specialized_tool',
+        ])
+          toolRegistry.registerTool(new MockTool({ name }));
+        expect(
+          toolRegistry.getFunctionDeclarations().map((tool) => tool.name),
+        ).toEqual(['batch_ops', 'custom_specialized_tool']);
+        expect(toolRegistry.getTool('read_file')).toBeUndefined();
+        expect(
+          toolRegistry.getFunctionDeclarationsFiltered(['read_file']),
+        ).toEqual([]);
+        vi.stubEnv('GEMINI_AUTHOR_BATCH_MODE', '');
+        expect(toolRegistry.getTool('read_file')).toBeDefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
     it('should use fully qualified names for MCP tools in declarations', () => {
       const serverName = 'my-server';
       const toolName = 'my-tool';

@@ -35,6 +35,7 @@ export const DEFAULT_OUTPUT_TOKEN_LIMIT = 1_048_576;
 export const GEMMA_4_TOKEN_LIMIT = 256_000;
 
 export function tokenLimit(model: Model): TokenCount {
+  if (/^gpt-6\.3-astra(?:-|$)/.test(model)) return 1_000_000;
   // Add other models as they become relevant or if specified by config
   // Pulled from https://ai.google.dev/gemini-api/docs/models
   switch (model) {

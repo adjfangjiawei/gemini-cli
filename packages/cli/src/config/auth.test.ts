@@ -27,6 +27,7 @@ vi.mock('./settings.js', () => ({
 describe('validateAuthMethod', () => {
   beforeEach(() => {
     vi.stubEnv('GEMINI_API_KEY', undefined);
+    vi.stubEnv('OPENAI_API_KEY', undefined);
     vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
     vi.stubEnv('GOOGLE_CLOUD_PROJECT_ID', undefined);
     vi.stubEnv('GOOGLE_CLOUD_LOCATION', undefined);
@@ -38,6 +39,19 @@ describe('validateAuthMethod', () => {
   });
 
   it.each([
+    {
+      description: 'accepts OpenAI credentials from the environment',
+      authType: AuthType.USE_OPENAI,
+      envs: { OPENAI_API_KEY: 'gpt-test-key' },
+      expected: null,
+    },
+    {
+      description: 'rejects OpenAI authentication without a credential',
+      authType: AuthType.USE_OPENAI,
+      envs: {},
+      expected:
+        'When using OpenAI, specify the OPENAI_API_KEY environment variable. Set OPENAI_BASE_URL for a compatible gateway.',
+    },
     {
       description: 'should return null for LOGIN_WITH_GOOGLE',
       authType: AuthType.LOGIN_WITH_GOOGLE,

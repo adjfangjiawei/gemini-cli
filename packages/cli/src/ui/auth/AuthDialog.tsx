@@ -19,6 +19,8 @@ import {
   clearCachedCredentialFile,
   type Config,
   debugLogger,
+  getExplicitAuthTypeFromEnv,
+  getAuthTypeFromEnv,
 } from '@google/gemini-cli-core';
 import { useKeypress } from '../hooks/useKeypress.js';
 import { AuthState } from '../types.js';
@@ -72,6 +74,16 @@ export function AuthDialog({
       key: AuthType.USE_GEMINI,
     },
     {
+      label: 'Use OpenAI / GPT API Key',
+      value: AuthType.USE_OPENAI,
+      key: AuthType.USE_OPENAI,
+    },
+    {
+      label: 'Use Gemini-compatible gateway',
+      value: AuthType.GATEWAY,
+      key: AuthType.GATEWAY,
+    },
+    {
       label: 'Vertex AI',
       value: AuthType.USE_VERTEX_AI,
       key: AuthType.USE_VERTEX_AI,
@@ -96,6 +108,8 @@ export function AuthDialog({
   }
 
   let initialAuthIndex = items.findIndex((item) => {
+    const explicit = getExplicitAuthTypeFromEnv();
+    if (explicit) return item.value === explicit;
     if (settings.merged.security.auth.selectedType) {
       return item.value === settings.merged.security.auth.selectedType;
     }
@@ -104,9 +118,8 @@ export function AuthDialog({
       return item.value === defaultAuthType;
     }
 
-    if (process.env['GEMINI_API_KEY']) {
-      return item.value === AuthType.USE_GEMINI;
-    }
+    const detected = getAuthTypeFromEnv();
+    if (detected) return item.value === detected;
 
     return item.value === AuthType.LOGIN_WITH_GOOGLE;
   });

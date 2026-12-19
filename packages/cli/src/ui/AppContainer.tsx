@@ -170,11 +170,15 @@ import { useHookDisplayState } from './hooks/useHookDisplayState.js';
 import { useBackgroundTaskManager } from './hooks/useBackgroundTaskManager.js';
 import {
   AutonomousSteerController,
-  loadLatestPipelineState,
   runAutonomousPipeline,
   shouldUseAutonomousPipeline,
   type PipelineCheckpointState,
 } from '../autonomousOrchestrator.js';
+import {
+  formatPipelines,
+  loadPipelineState,
+  parsePipelineCommand,
+} from '../pipelineRecords.js';
 import {
   WARNING_PROMPT_DURATION_MS,
   QUEUE_ERROR_DISPLAY_DURATION_MS,
@@ -1683,15 +1687,24 @@ Logging in with Google... Restarting Gemini CLI to continue.
       const trimmed = submittedValue.trim();
       const isSlash = isSlashCommand(trimmed);
 
-      // Interactive `/resume pipeline` resumes any paused/interrupted autonomous pipeline checkpoint!
-      if (/^\/resume\s+pipeline(?:\s+([\s\S]*))?$/i.test(trimmed)) {
-        const extraSteer =
-          trimmed.replace(/^\/resume\s+pipeline/i, '').trim() || '';
-        const saved = loadLatestPipelineState(config.getTargetDir());
+      const pipeline = parsePipelineCommand(trimmed);
+      if (pipeline) {
+        if (pipeline.list) {
+          historyManager.addItem({
+            type: 'info',
+            text: formatPipelines(config.getTargetDir()),
+          });
+          addInput(submittedValue);
+          return;
+        }
+        const saved = loadPipelineState(
+          config.getTargetDir(),
+          pipeline.selector,
+        );
         if (!saved) {
           historyManager.addItem({
             type: 'info',
-            text: 'No saved autonomous pipeline checkpoint found in .gemini/pipeline/latest-state.json.',
+            text: 'No valid checkpoint for this run. Use /resume pipeline --list to check the run ID.',
           });
         } else if (autoSteerRef.current?.isRunning) {
           historyManager.addItem({
@@ -1699,7 +1712,7 @@ Logging in with Google... Restarting Gemini CLI to continue.
             text: 'Autonomous pipeline is already running. Press Enter to queue or Alt+M to steer immediately.',
           });
         } else {
-          launchInteractiveAutonomousPipeline(extraSteer, saved);
+          launchInteractiveAutonomousPipeline(pipeline.steer, saved);
         }
         addInput(submittedValue);
         return;
@@ -1712,7 +1725,8 @@ Logging in with Google... Restarting Gemini CLI to continue.
         return;
       }
 
-      const isIdle = streamingState === StreamingState.Idle && !isAutonomousRunning;
+      const isIdle =
+        streamingState === StreamingState.Idle && !isAutonomousRunning;
       const isAgentRunning =
         streamingState === StreamingState.Responding ||
         isToolExecuting(pendingHistoryItems) ||

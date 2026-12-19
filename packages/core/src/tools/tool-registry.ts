@@ -44,6 +44,20 @@ import {
 
 type ToolParams = Record<string, unknown>;
 
+const AUTHOR_BATCH_REPLACED_TOOLS = new Set([
+  'update_topic',
+  'list_directory',
+  'read_file',
+  'read_many_files',
+  'grep_search',
+  'glob',
+  'run_shell_command',
+  'replace',
+  'write_file',
+  'enter_plan_mode',
+  'exit_plan_mode',
+]);
+
 class DiscoveredToolInvocation extends BaseToolInvocation<
   ToolParams,
   ToolResult
@@ -606,6 +620,11 @@ export class ToolRegistry {
     tool: AnyDeclarativeTool,
     excludeTools?: Set<string>,
   ): boolean {
+    if (
+      process.env['GEMINI_AUTHOR_BATCH_MODE'] === '1' &&
+      AUTHOR_BATCH_REPLACED_TOOLS.has(tool.name)
+    )
+      return false;
     excludeTools ??=
       this.expandExcludeToolsWithAliases(
         this.config.getExcludeTools(

@@ -16,6 +16,7 @@ import { type ContentGenerator } from './contentGenerator.js';
 import type { LlmRole } from '../telemetry/llmRole.js';
 import type { UserTierId, GeminiUserTier } from '../code_assist/types.js';
 import { normalizeModelId } from '../utils/modelUtils.js';
+import { stripProviderReplay } from './providerContent.js';
 
 export class ModelMappingContentGenerator implements ContentGenerator {
   constructor(
@@ -64,7 +65,7 @@ export class ModelMappingContentGenerator implements ContentGenerator {
     role: LlmRole,
   ): Promise<GenerateContentResponse> {
     return this.wrapped.generateContent(
-      this.mapModel(request),
+      this.mapModel(stripProviderReplay(request)),
       userPromptId,
       role,
     );
@@ -76,14 +77,16 @@ export class ModelMappingContentGenerator implements ContentGenerator {
     role: LlmRole,
   ): Promise<AsyncGenerator<GenerateContentResponse>> {
     return this.wrapped.generateContentStream(
-      this.mapModel(request),
+      this.mapModel(stripProviderReplay(request)),
       userPromptId,
       role,
     );
   }
 
   countTokens(request: CountTokensParameters): Promise<CountTokensResponse> {
-    return this.wrapped.countTokens(this.mapModel(request));
+    return this.wrapped.countTokens(
+      this.mapModel(stripProviderReplay(request)),
+    );
   }
 
   embedContent(request: EmbedContentParameters): Promise<EmbedContentResponse> {

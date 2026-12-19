@@ -8,6 +8,8 @@ import { useState, useEffect, useCallback } from 'react';
 import type { LoadedSettings } from '../../config/settings.js';
 import {
   AuthType,
+  getExplicitAuthTypeFromEnv,
+  getAuthTypeFromEnv,
   type Config,
   loadApiKey,
   debugLogger,
@@ -93,7 +95,12 @@ export const useAuthCommand = (
         return;
       }
 
-      const authType = settings.merged.security.auth.selectedType;
+      const authType =
+        getExplicitAuthTypeFromEnv() ||
+        settings.merged.security.auth.selectedType ||
+        (getAuthTypeFromEnv() === AuthType.USE_OPENAI
+          ? AuthType.USE_OPENAI
+          : undefined);
       if (!authType) {
         if (process.env['GEMINI_API_KEY']) {
           onAuthError(

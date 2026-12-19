@@ -865,6 +865,22 @@ export async function start_sandbox(
     }
 
     // copy TERM and COLORTERM to try to maintain terminal setup
+    for (const name of [
+      'OPENAI_API_KEY',
+      'OPENAI_BASE_URL',
+      'OPENAI_MODEL',
+      'OPENAI_REASONING_EFFORT',
+      'OPENAI_PERSISTENT_MODE',
+      'OPENAI_MAX_OUTPUT_TOKENS',
+      'OPENAI_SERVICE_TIER',
+      'OPENAI_PROMPT_CACHE_TTL',
+      'OPENAI_CACHE_GUARD',
+      'GEMINI_CLI_PROVIDER',
+    ]) {
+      if (process.env[name]) args.push('--env', `${name}=${process.env[name]}`);
+    }
+
+    // copy TERM and COLORTERM to try to maintain terminal setup
     if (process.env['TERM']) {
       args.push('--env', `TERM=${process.env['TERM']}`);
     }
@@ -1362,6 +1378,16 @@ async function start_lxc_sandbox(
       GOOGLE_CLOUD_PROJECT_ID: process.env['GOOGLE_CLOUD_PROJECT_ID'],
       GOOGLE_CLOUD_LOCATION: process.env['GOOGLE_CLOUD_LOCATION'],
       GEMINI_MODEL: process.env['GEMINI_MODEL'],
+      OPENAI_API_KEY: process.env['OPENAI_API_KEY'],
+      OPENAI_BASE_URL: process.env['OPENAI_BASE_URL'],
+      OPENAI_MODEL: process.env['OPENAI_MODEL'],
+      OPENAI_REASONING_EFFORT: process.env['OPENAI_REASONING_EFFORT'],
+      OPENAI_PERSISTENT_MODE: process.env['OPENAI_PERSISTENT_MODE'],
+      OPENAI_MAX_OUTPUT_TOKENS: process.env['OPENAI_MAX_OUTPUT_TOKENS'],
+      OPENAI_SERVICE_TIER: process.env['OPENAI_SERVICE_TIER'],
+      OPENAI_PROMPT_CACHE_TTL: process.env['OPENAI_PROMPT_CACHE_TTL'],
+      OPENAI_CACHE_GUARD: process.env['OPENAI_CACHE_GUARD'],
+      GEMINI_CLI_PROVIDER: process.env['GEMINI_CLI_PROVIDER'],
       TERM: process.env['TERM'],
       COLORTERM: process.env['COLORTERM'],
       GEMINI_CLI_IDE_SERVER_PORT: process.env['GEMINI_CLI_IDE_SERVER_PORT'],

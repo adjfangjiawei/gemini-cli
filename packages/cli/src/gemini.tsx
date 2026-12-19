@@ -17,6 +17,7 @@ import {
   createSessionId,
   logUserPrompt,
   AuthType,
+  resolveAuthType,
   UserPromptEvent,
   coreEvents,
   CoreEvent,
@@ -42,10 +43,10 @@ import {
 
 import { loadCliConfig, parseArguments } from './config/config.js';
 import {
-  loadLatestPipelineState,
   runAutonomousPipeline,
   shouldUseAutonomousPipeline,
 } from './autonomousOrchestrator.js';
+import { formatPipelines, loadPipelineState } from './pipelineRecords.js';
 import * as cliConfig from './config/config.js';
 import { readStdin } from './utils/readStdin.js';
 import { createHash } from 'node:crypto';
@@ -59,12 +60,22 @@ import { Agent as UndiciAgent, setGlobalDispatcher } from 'undici';
 // dead TCP sockets via per-chunk idle bodyTimeout (default 5 min of ZERO bytes between chunks;
 // resets on every SSE byte so active 30+ min thinking/streaming NEVER times out!).
 try {
-  const headersTimeoutMs = Number(process.env['GEMINI_HEADERS_TIMEOUT_MS'] ?? '1800000');
-  const bodyIdleTimeoutMs = Number(process.env['GEMINI_BODY_IDLE_TIMEOUT_MS'] ?? '300000');
+  const headersTimeoutMs = Number(
+    process.env['GEMINI_HEADERS_TIMEOUT_MS'] ?? '1800000',
+  );
+  const bodyIdleTimeoutMs = Number(
+    process.env['GEMINI_BODY_IDLE_TIMEOUT_MS'] ?? '300000',
+  );
   setGlobalDispatcher(
     new UndiciAgent({
-      headersTimeout: Number.isFinite(headersTimeoutMs) && headersTimeoutMs >= 0 ? headersTimeoutMs : 1_800_000,
-      bodyTimeout: Number.isFinite(bodyIdleTimeoutMs) && bodyIdleTimeoutMs >= 0 ? bodyIdleTimeoutMs : 300_000,
+      headersTimeout:
+        Number.isFinite(headersTimeoutMs) && headersTimeoutMs >= 0
+          ? headersTimeoutMs
+          : 1_800_000,
+      bodyTimeout:
+        Number.isFinite(bodyIdleTimeoutMs) && bodyIdleTimeoutMs >= 0
+          ? bodyIdleTimeoutMs
+          : 300_000,
       connectTimeout: 60_000,
     }),
   );
@@ -568,6 +579,11 @@ export async function main() {
   });
 
   const argv = await argvPromise;
+  if (argv.listPipelines) {
+    writeToStdout(formatPipelines(process.cwd()) + '\n');
+    await runExitCleanup();
+    return;
+  }
 
   const { sessionId, resumedSessionData } = await resolveSessionId(
     argv.resume,
@@ -655,22 +671,18 @@ export async function main() {
   // redirect.
   let initialAuthFailed = false;
   let initialAuthError: unknown = undefined;
+  const startupAuthType = resolveAuthType(
+    settings.merged.security.auth.selectedType,
+  );
   if (!settings.merged.security.auth.useExternal && !argv.isCommand) {
     try {
-      if (
-        partialConfig.isInteractive() &&
-        settings.merged.security.auth.selectedType
-      ) {
-        const err = await validateAuthMethod(
-          settings.merged.security.auth.selectedType,
-        );
+      if (partialConfig.isInteractive() && startupAuthType) {
+        const err = await validateAuthMethod(startupAuthType);
         if (err) {
           throw new Error(err);
         }
 
-        await partialConfig.refreshAuth(
-          settings.merged.security.auth.selectedType,
-        );
+        await partialConfig.refreshAuth(startupAuthType);
       } else if (!partialConfig.isInteractive()) {
         const authType = await validateNonInteractiveAuth(
           settings.merged.security.auth.selectedType,
@@ -1057,10 +1069,14 @@ export async function main() {
     initializeOutputListenersAndFlush(config);
 
     if (argv.resumePipeline) {
-      const saved = loadLatestPipelineState(config.getTargetDir());
+      const selector =
+        typeof argv.resumePipeline === 'string'
+          ? argv.resumePipeline
+          : 'latest';
+      const saved = loadPipelineState(config.getTargetDir(), selector);
       if (!saved) {
         writeToStderr(
-          'No saved autonomous pipeline checkpoint found in .gemini/pipeline/latest-state.json.\n',
+          'No valid checkpoint for this run in the current workspace. Use --list-pipelines to check the run ID.\n',
         );
         await runExitCleanup();
         process.exit(ExitCodes.FATAL_INPUT_ERROR);
@@ -1098,7 +1114,7 @@ export async function main() {
     }
     // Call cleanup before process.exit, which causes cleanup to not run
     await runExitCleanup();
-    process.exit(ExitCodes.SUCCESS);
+    process.exit(process.exitCode ?? ExitCodes.SUCCESS);
   }
 }
 

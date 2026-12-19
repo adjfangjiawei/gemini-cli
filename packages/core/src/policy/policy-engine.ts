@@ -1113,7 +1113,8 @@ export class PolicyEngine {
         }
       }
 
-      // Build File Protection: Always require user confirmation when modifying build configuration files
+      // Explicit YOLO approval also covers build registration edits. Preserve
+      // build-file confirmation in the other approval modes.
       const isFileEditTool = toolNamesToTry.some((name) => {
         if (
           EDIT_TOOL_NAMES.has(name) ||
@@ -1135,7 +1136,7 @@ export class PolicyEngine {
         const tokens = name.toLowerCase().split(/[^a-z0-9]+/);
         return tokens.some((token) => editKeywords.has(token));
       });
-      if (isFileEditTool) {
+      if (isFileEditTool && this.approvalMode !== ApprovalMode.YOLO) {
         let targetPath = extractFilePathFromArgs(toolCall.args);
         if (targetPath) {
           targetPath = targetPath.trim();

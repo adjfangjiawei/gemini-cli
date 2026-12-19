@@ -653,6 +653,24 @@ describe('parseArguments', () => {
     }
   });
 
+  it.each([
+    [['--resume-pipeline'],'latest'],
+    [['--resume-pipeline','--yolo'],'latest'],
+    [['--resume-pipeline','2026-12-17T13-52-59-805Z'],'2026-12-17T13-52-59-805Z'],
+    [['--resume-pipeline=selected-run'],'selected-run'],
+  ] as const)('accepts an optional pipeline run ID with %j',async(flags,id)=>{
+    process.argv=['node','script.js',...flags];
+    const args=await parseArguments(createTestMergedSettings());
+    expect(args.resumePipeline).toBe(id);
+  });
+
+  it('lists pipeline records independently of regular session listing',async()=>{
+    process.argv=['node','script.js','--list-pipelines'];
+    const args=await parseArguments(createTestMergedSettings());
+    expect(args.listPipelines).toBe(true);
+    expect(args.resumePipeline).toBeUndefined();
+  });
+
   it('should return RESUME_LATEST constant when --resume is passed without a value', async () => {
     const originalIsTTY = process.stdin.isTTY;
     process.stdin.isTTY = true; // Make it interactive to avoid validation error
@@ -790,6 +808,8 @@ describe('loadCliConfig', () => {
   });
 
   describe('Model resolution', () => {
+    beforeEach(()=>vi.stubEnv('GEMINI_CLI_PROVIDER','gemini'));
+    afterEach(()=>vi.unstubAllEnvs());
     it('should handle multiple --model flags by taking the last one', async () => {
       const argv = {
         query: undefined,
@@ -1868,11 +1888,23 @@ describe('loadCliConfig with admin.mcp.config', () => {
 
 describe('loadCliConfig model selection', () => {
   beforeEach(() => {
+    vi.stubEnv('GEMINI_CLI_PROVIDER','gemini');
     vi.spyOn(ExtensionManager.prototype, 'getExtensions').mockReturnValue([]);
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.resetAllMocks();
+  });
+
+  it('respects explicit GPT selection despite saved Google model preferences',async()=>{
+    vi.stubEnv('OPENAI_MODEL','gpt-6.3-astra');
+    vi.stubEnv('OPENAI_REASONING_EFFORT','persistent');
+    process.argv=['node','script.js','--provider','openai','--reasoning-effort','persistent'];
+    const argv=await parseArguments(createTestMergedSettings());
+    const config=await loadCliConfig(createTestMergedSettings({model:{name:'gemini-2.5-pro'}}),'test-session',argv);
+    expect(config.getModel()).toBe('gpt-6.3-astra');
+    expect(process.env['OPENAI_REASONING_EFFORT']).toBe('persistent');
   });
 
   it('selects a model from settings.json if provided', async () => {

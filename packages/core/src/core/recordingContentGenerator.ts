@@ -13,7 +13,10 @@ import type {
   EmbedContentParameters,
 } from '@google/genai';
 import { appendFileSync } from 'node:fs';
-import type { ContentGenerator } from './contentGenerator.js';
+import type {
+  ContentGenerator,
+  ContentGenerationMetadata,
+} from './contentGenerator.js';
 import type { FakeResponse } from './fakeContentGenerator.js';
 import type { UserTierId } from '../code_assist/types.js';
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
@@ -37,6 +40,18 @@ export class RecordingContentGenerator implements ContentGenerator {
 
   get userTierName(): string | undefined {
     return this.realGenerator.userTierName;
+  }
+
+  getRequestMetadata(
+    request?: GenerateContentParameters,
+  ): ContentGenerationMetadata {
+    return (
+      this.realGenerator.getRequestMetadata?.(request) ?? {
+        provider: 'gemini',
+        model: request?.model,
+        thinkingLevel: request?.config?.thinkingConfig?.thinkingLevel,
+      }
+    );
   }
 
   async generateContent(

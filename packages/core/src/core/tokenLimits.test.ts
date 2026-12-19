@@ -55,32 +55,37 @@ describe('tokenLimit', () => {
   it('should have the correct default token limit value', () => {
     expect(DEFAULT_TOKEN_LIMIT).toBe(1_048_576);
   });
+
+  it('uses the installed GPT Astra context catalog without asserting an output capacity', () => {
+    expect(tokenLimit('gpt-6.3-astra')).toBe(1_000_000);
+    expect(outputTokenLimit('gpt-6.3-astra')).toBeUndefined();
+  });
 });
 
 describe('outputTokenLimit', () => {
-  it('should return 65,536 for default and GA Gemini models', () => {
-    expect(outputTokenLimit(DEFAULT_GEMINI_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(DEFAULT_GEMINI_FLASH_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(DEFAULT_GEMINI_FLASH_LITE_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(BASE_GEMINI_FLASH_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(LATEST_GEMINI_FLASH_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(BASE_GEMINI_FLASH_LITE_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(LATEST_GEMINI_FLASH_LITE_MODEL)).toBe(65_536);
-    expect(outputTokenLimit('gemini-2.5-flash')).toBe(65_536);
-    expect(outputTokenLimit('gemini-2.5-flash-lite')).toBe(65_536);
+  it('should return the configured long-output budget for default and GA Gemini models', () => {
+    expect(outputTokenLimit(DEFAULT_GEMINI_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(DEFAULT_GEMINI_FLASH_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(DEFAULT_GEMINI_FLASH_LITE_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(BASE_GEMINI_FLASH_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(LATEST_GEMINI_FLASH_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(BASE_GEMINI_FLASH_LITE_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(LATEST_GEMINI_FLASH_LITE_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit('gemini-2.5-flash')).toBe(1_048_576);
+    expect(outputTokenLimit('gemini-2.5-flash-lite')).toBe(1_048_576);
   });
 
-  it('should return 65,536 for preview Gemini models and aliases', () => {
-    expect(outputTokenLimit(PREVIEW_GEMINI_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(PREVIEW_GEMINI_3_1_MODEL)).toBe(65_536);
+  it('should return the configured long-output budget for preview Gemini models and aliases', () => {
+    expect(outputTokenLimit(PREVIEW_GEMINI_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(PREVIEW_GEMINI_3_1_MODEL)).toBe(1_048_576);
     expect(outputTokenLimit(PREVIEW_GEMINI_3_1_CUSTOM_TOOLS_MODEL)).toBe(
-      65_536,
+      1_048_576,
     );
-    expect(outputTokenLimit(PREVIEW_GEMINI_FLASH_MODEL)).toBe(65_536);
-    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_AUTO)).toBe(65_536);
-    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_PRO)).toBe(65_536);
-    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_FLASH)).toBe(65_536);
-    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_FLASH_LITE)).toBe(65_536);
+    expect(outputTokenLimit(PREVIEW_GEMINI_FLASH_MODEL)).toBe(1_048_576);
+    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_AUTO)).toBe(1_048_576);
+    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_PRO)).toBe(1_048_576);
+    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_FLASH)).toBe(1_048_576);
+    expect(outputTokenLimit(GEMINI_MODEL_ALIAS_FLASH_LITE)).toBe(1_048_576);
   });
 
   it('should return undefined for unknown or custom models', () => {
@@ -92,6 +97,6 @@ describe('outputTokenLimit', () => {
   });
 
   it('should have the correct default output token limit value', () => {
-    expect(DEFAULT_OUTPUT_TOKEN_LIMIT).toBe(65_536);
+    expect(DEFAULT_OUTPUT_TOKEN_LIMIT).toBe(1_048_576);
   });
 });

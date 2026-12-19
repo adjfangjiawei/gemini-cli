@@ -52,6 +52,9 @@ import {
   type HookEventName,
   type OutputFormat,
   detectIdeFromEnv,
+  AuthType,
+  resolveAuthType,
+  resolveOpenAIModel,
 } from '@google/gemini-cli-core';
 import {
   type Settings,
@@ -93,7 +96,8 @@ export interface CliArgs {
   autonomous?: boolean | undefined;
   simple?: boolean | undefined;
   promptFile?: string | undefined;
-  resumePipeline?: boolean | undefined;
+  resumePipeline?: string | boolean;
+  listPipelines?: boolean;
   approvalMode: string | undefined;
   policy: string[] | undefined;
   adminPolicy: string[] | undefined;
@@ -262,6 +266,12 @@ export async function parseArguments(
       if (sessionFlags > 1) {
         return 'The flags --resume, --session-id, and --session-file are mutually exclusive. Please provide only one.';
       }
+      if (
+        argv['resume-pipeline'] !== undefined &&
+        (sessionFlags || argv['list-pipelines'])
+      ) {
+        return 'Choose one pipeline or session action at a time.';
+      }
 
       if (argv['prompt'] && hasPositionalQuery) {
         return 'Cannot use both a positional prompt and the --prompt (-p) flag together';
@@ -299,6 +309,28 @@ export async function parseArguments(
         .positional('query', {
           description:
             'Initial prompt. Runs in interactive mode by default; use -p/--prompt for non-interactive.',
+        })
+        .option('provider', {
+          type: 'string',
+          choices: ['gemini', 'openai'],
+          description:
+            'Select the model provider. Overrides the saved authentication selection.',
+        })
+        .option('reasoning-effort', {
+          type: 'string',
+          choices: [
+            'none',
+            'minimal',
+            'low',
+            'medium',
+            'high',
+            'xhigh',
+            'max',
+            'ultra',
+            'persistent',
+          ],
+          description:
+            'OpenAI reasoning mode. Persistent is preserved for every model call.',
         })
         .option('model', {
           alias: 'm',
@@ -344,10 +376,16 @@ export async function parseArguments(
             'Read the prompt from a UTF-8 file (avoids Windows cmd.exe 8191-char limit).',
         })
         .option('resume-pipeline', {
+          type: 'string',
+          skipValidation: true,
+          coerce: (value: string) => value.trim() || 'latest',
+          description:
+            'Resume the latest autonomous pipeline or specify an exact run ID from --list-pipelines.',
+        })
+        .option('list-pipelines', {
           type: 'boolean',
           description:
-            'Resume the latest checkpointed autonomous 5-stage Clean-Room pipeline from .gemini/pipeline/latest-state.json.',
-          default: false,
+            'List saved autonomous runs for the current workspace without starting a model.',
         })
         .option('worktree', {
           alias: 'w',
@@ -565,13 +603,21 @@ export async function parseArguments(
     if (result['autonomous']) {
       process.env['GEMINI_AUTONOMOUS_PIPELINE'] = '1';
     }
-    if (typeof result['prompt-file'] === 'string' && result['prompt-file'].trim()) {
-      const pf = path.resolve(result['prompt-file'].trim());
+    const promptFile = result['prompt-file'];
+    if (typeof promptFile === 'string' && promptFile.trim()) {
+      const pf = path.resolve(promptFile.trim());
       result['prompt'] = fs.readFileSync(pf, 'utf8');
     }
-    // Zero-config gateway model default: default to gemini-4-carbon when custom gateway is set
+    if (result['provider'])
+      process.env['GEMINI_CLI_PROVIDER'] = String(result['provider']);
+    if (result['reasoning-effort'])
+      process.env['OPENAI_REASONING_EFFORT'] = String(
+        result['reasoning-effort'],
+      );
+    // Gemini gateway defaults remain separate from OpenAI model selection.
     if (
       process.env['GOOGLE_GEMINI_BASE_URL'] &&
+      resolveAuthType() !== AuthType.USE_OPENAI &&
       !result['model'] &&
       !process.env['GEMINI_MODEL']
     ) {
@@ -644,6 +690,8 @@ export async function parseArguments(
       Boolean(result['list-extensions']) ||
       Boolean(result['listSessions']) ||
       Boolean(result['list-sessions']) ||
+      Boolean(result['listPipelines']) ||
+      Boolean(result['resumePipeline']) ||
       Boolean(result['deleteSession']) ||
       Boolean(result['delete-session']) ||
       (Boolean(result['prompt']) &&
@@ -976,9 +1024,16 @@ export async function loadCliConfig(
     interactive,
   );
 
-  const defaultModel = GEMINI_MODEL_ALIAS_AUTO;
+  const usingOpenAI =
+    resolveAuthType(settings.security?.auth?.selectedType) ===
+    AuthType.USE_OPENAI;
+  const defaultModel = usingOpenAI
+    ? process.env['OPENAI_MODEL'] || 'gpt-6.3-astra'
+    : GEMINI_MODEL_ALIAS_AUTO;
   const rawModel =
-    argv.model || process.env['GEMINI_MODEL'] || settings.model?.name;
+    argv.model ||
+    (usingOpenAI ? process.env['OPENAI_MODEL'] : process.env['GEMINI_MODEL']) ||
+    settings.model?.name;
 
   // Ensure specifiedModel is a string (e.g. if yargs parsed multiple --model as an array)
   const specifiedModel = Array.isArray(rawModel)
@@ -987,8 +1042,9 @@ export async function loadCliConfig(
       ? undefined
       : String(rawModel ?? '').trim() || '';
 
-  const resolvedModel =
-    specifiedModel === GEMINI_MODEL_ALIAS_AUTO
+  const resolvedModel = usingOpenAI
+    ? resolveOpenAIModel(specifiedModel || defaultModel, defaultModel)
+    : specifiedModel === GEMINI_MODEL_ALIAS_AUTO
       ? defaultModel
       : specifiedModel || defaultModel;
   const sandboxConfig = await loadSandboxConfig(settings, argv);

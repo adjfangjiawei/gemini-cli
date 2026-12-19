@@ -4533,7 +4533,7 @@ describe('PolicyEngine', () => {
       expect(makefileCheck.decision).toBe(PolicyDecision.ASK_USER);
     });
 
-    it('should require ASK_USER for build files even in YOLO mode', async () => {
+    it('should allow build files when YOLO approval is explicitly selected', async () => {
       const engine = new PolicyEngine({
         approvalMode: ApprovalMode.YOLO,
       });
@@ -4548,7 +4548,7 @@ describe('PolicyEngine', () => {
       );
       expect(regularCheck.decision).toBe(PolicyDecision.ALLOW);
 
-      // BUILD.bazel must still require ASK_USER
+      // Explicit YOLO approval includes build configuration edits.
       const buildCheck = await engine.check(
         {
           name: 'replace',
@@ -4556,7 +4556,46 @@ describe('PolicyEngine', () => {
         },
         undefined,
       );
-      expect(buildCheck.decision).toBe(PolicyDecision.ASK_USER);
+      expect(buildCheck.decision).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should allow non-interactive CMake registration edits in YOLO mode', async () => {
+      const engine = new PolicyEngine({
+        approvalMode: ApprovalMode.YOLO,
+        nonInteractive: true,
+      });
+      expect(
+        (
+          await engine.check(
+            {
+              name: 'replace',
+              args: {
+                file_path: 'src/common/CMakeLists.txt',
+                instruction: 'register source',
+              },
+            },
+            undefined,
+          )
+        ).decision,
+      ).toBe(PolicyDecision.ALLOW);
+    });
+
+    it('should preserve an explicit deny rule for build files in YOLO mode', async () => {
+      const engine = new PolicyEngine({
+        approvalMode: ApprovalMode.YOLO,
+        rules: [{ toolName: 'replace', decision: PolicyDecision.DENY }],
+      });
+      expect(
+        (
+          await engine.check(
+            {
+              name: 'replace',
+              args: { file_path: 'CMakeLists.txt', instruction: 'edit' },
+            },
+            undefined,
+          )
+        ).decision,
+      ).toBe(PolicyDecision.DENY);
     });
 
     it('should return DENY for build files in nonInteractive mode when otherwise ALLOWed', async () => {

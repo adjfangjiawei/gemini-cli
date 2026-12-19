@@ -11,7 +11,7 @@ import {
   tokenLimit,
   outputTokenLimit,
   DEFAULT_TOKEN_LIMIT,
-  getAuthTypeFromEnv,
+  resolveAuthType,
   debugLogger,
 } from '@google/gemini-cli-core';
 import chalk from 'chalk';
@@ -123,7 +123,7 @@ export async function handleList(
   await config.storage.initialize();
 
   const authConfig = settings.merged.security?.auth;
-  const authType = authConfig?.selectedType || getAuthTypeFromEnv();
+  const authType = resolveAuthType(authConfig?.selectedType);
   const enforcedType = authConfig?.enforcedType;
   if (enforcedType && authType !== enforcedType) {
     const message = authType
@@ -160,7 +160,13 @@ export async function handleList(
     return;
   }
 
-  process.stdout.write(chalk.bold('Available Gemini Models:') + '\n\n');
+  process.stdout.write(
+    chalk.bold(
+      authType === AuthType.USE_OPENAI
+        ? 'Configured OpenAI Model'
+        : 'Available Gemini Models:',
+    ) + '\n\n',
+  );
   for (const model of models) {
     process.stdout.write(`${chalk.bold(model.modelId)} (${model.name})\n`);
     if (model.description) {

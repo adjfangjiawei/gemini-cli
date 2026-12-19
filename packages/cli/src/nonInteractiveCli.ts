@@ -73,6 +73,8 @@ interface RunNonInteractiveParams {
   prependParts?: Part[];
   canEarlyExitOnCleanTools?: () => Promise<boolean>;
   onEarlyExitToolResponses?: (parts: Part[]) => void;
+  inputParts?: Part[];
+  initialDeepThinkPhase?: number;
 }
 
 /**
@@ -104,6 +106,8 @@ export async function runNonInteractive(
     prependParts,
     canEarlyExitOnCleanTools,
     onEarlyExitToolResponses,
+    inputParts,
+    initialDeepThinkPhase,
   } = params;
   const isEmbeddedOrchestratorCall = Boolean(externalAbortSignal);
 
@@ -345,9 +349,9 @@ export async function runNonInteractive(
         });
       }
 
-      let query: Part[] | undefined;
+      let query: Part[] | undefined = inputParts;
 
-      if (isSlashCommand(input)) {
+      if (!query && isSlashCommand(input)) {
         const slashCommandResult = await handleSlashCommand(
           input,
           abortController,
@@ -410,9 +414,10 @@ export async function runNonInteractive(
               0,
               Number(process.env['GEMINI_DEEP_THINK_PHASES'] || '0') || 0,
             );
-      let currentDeepThinkPhase = totalDeepThinkPhases > 0 ? 1 : 0;
+      let currentDeepThinkPhase =
+        initialDeepThinkPhase ?? (totalDeepThinkPhases > 0 ? 1 : 0);
       const hasPreloadedCtx = input.includes('<preloaded_context>');
-      if (totalDeepThinkPhases > 0) {
+      if (totalDeepThinkPhases > 0 && initialDeepThinkPhase === undefined) {
         process.stderr.write(
           `[DeepThink] Multi-phase Think-Before-Act enabled (${totalDeepThinkPhases} HIGH thinking phase(s) -> Execution phase, KV prefix preserved)\n`,
         );
@@ -476,7 +481,10 @@ export async function runNonInteractive(
         for await (const event of responseStream) {
           if (abortController.signal.aborted) {
             if (isEmbeddedOrchestratorCall) {
-              throw abortController.signal.reason ?? new Error('Operation cancelled.');
+              throw (
+                abortController.signal.reason ??
+                new Error('Operation cancelled.')
+              );
             }
             handleCancellationError(config, abortExitCode);
           }
@@ -753,7 +761,9 @@ export async function runNonInteractive(
                 `[STREAM DROP CONTINUATION ${streamDropRecoveries}/${MAX_STREAM_DROP_RECOVERIES} — DEEP-THINK PHASE ${currentDeepThinkPhase}/${totalDeepThinkPhases}]`,
                 `A transient upstream network drop interrupted your previous response right after the text above. Do NOT repeat any already emitted text and DO NOT call any tools. Immediately continue verbatim from the exact cutoff point and finish the remainder of your Phase ${currentDeepThinkPhase}/${totalDeepThinkPhases} per-file detail blueprint as visible Markdown text (still do NOT write code files yet).`,
               ].join('\n');
-              currentMessages = [{ role: 'user', parts: [{ text: continueMsg }] }];
+              currentMessages = [
+                { role: 'user', parts: [{ text: continueMsg }] },
+              ];
             } else {
               // Zero visible text arrived before drop: resend EXACT original user turn unmodified so contents[0] hash stays 100% identical!
               currentMessages = [droppedUserTurn];
@@ -957,20 +967,13 @@ export async function runNonInteractive(
           }
 
           for (const tc of completedToolCalls) {
+            const writes = tc.request.args?.['writes'];
             if (
               tc.request.name === 'replace' ||
               tc.request.name === 'write_file' ||
               (tc.request.name === 'batch_ops' &&
-                Array.isArray(
-                  (tc.request.args as Record<string, unknown> | undefined)?.[
-                    'writes'
-                  ],
-                ) &&
-                (
-                  (tc.request.args as Record<string, unknown>)[
-                    'writes'
-                  ] as unknown[]
-                ).length > 0)
+                Array.isArray(writes) &&
+                writes.length > 0)
             ) {
               hadMutationToolInPass = true;
             }
@@ -1002,9 +1005,7 @@ export async function runNonInteractive(
               }
               const partsText = (tc.response.responseParts ?? [])
                 .map((p) => {
-                  const r = p.functionResponse?.response as
-                    | Record<string, unknown>
-                    | undefined;
+                  const r = p.functionResponse?.response;
                   return typeof r?.['output'] === 'string'
                     ? r['output']
                     : typeof r?.['result'] === 'string'
@@ -1123,6 +1124,13 @@ export async function runNonInteractive(
                   {
                     text: `[EXECUTION PHASE — EXPANDED PER-FILE BLUEPRINT LOCKED (ZERO COMPRESSION, PACED 1–2 FILES/TURN)]\nYour expanded per-file production blueprint above is approved and locked. Implement **100% of EVERY planned mechanism, data structure, fast/slow path, lifecycle/reclamation policy, concurrency protocol, diagnostic hook, and boundary guard**—STRICTLY FORBIDDEN from silently simplifying, summarizing away, or compressing the locked design back into a minimal demo while coding!\n1. **PACED HIGH-DEPTH STREAMING EMISSION (AT MOST 1–2 PRIMARY FILES PER TURN — NEVER RUSH OR DUMP TOO MANY FILES AT ONCE!):**\n   - Do NOT cram 3+ heavy implementation files into one generation turn (that causes shallow demo compression and gateway timeouts!).\n   - Emit **AT MOST 1–2 primary source files in this turn** (e.g., 1 single complex file, or 1 paired interface + implementation, plus any tiny build-registration update if needed) using exact plain-text fences:\n<<<WRITE_FILE: relative/path/to/file >>>\n...complete verbatim uncompressed production file implementing 100% of the expanded locked blueprint (ZERO stubs/TODOs, ZERO silent simplification)...\n<<<END_WRITE_FILE: relative/path/to/file >>>\n   - NEVER stuff large files into \`batch_ops({ writes: [...] })\` JSON! Our CLI flushes every \`<<<WRITE_FILE>>>\` block LIVE to disk during streaming and immediately resumes you on the SAME warm KV-cached session if additional files remain for this unit.\n2. **CONSOLIDATED REAL BUILD & CLEANLINESS GATE (ONE SINGLE CALL!):** Once ALL files for this unit are on disk, chain ALL build compilation AND static cleanliness checks (e.g., build + zero-TODO check) into **ONE single \`batch_ops({ commands: [...] })\` call**—NEVER waste a separate follow-up turn just to run a tiny grep or build re-check! If real build output reveals ANY errors, NEVER debug them 1 tiny command per turn—batch ALL diagnostic reads, ALL surgical fixes (prefer targeted \`replace\` edits for localized compiler fixes; use \`<<<WRITE_FILE>>>\` only when rewriting a full file), and ALL re-verification commands into **ONE consolidated turn** until 100% green.\n3. Once your consolidated build & check command exits 0 cleanly, the unit is complete.`,
                   },
+                  ...(process.env['GEMINI_AUTHOR_BATCH_MODE'] === '1'
+                    ? [
+                        {
+                          text: 'Author batch mode is active. Use batch_ops.reads for raw reads, batch_ops.replacements with file_path/old_string/new_string for surgical edits, and batch_ops.commands for real build and verification. Put all known edits and their commands in one batch. Standalone read, shell, replace, and task-title tools are unavailable. Report status as ordinary text. Do not call a tool only to announce the next action.',
+                        },
+                      ]
+                    : []),
                 ],
               },
             ];

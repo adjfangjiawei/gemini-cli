@@ -31,7 +31,10 @@ import {
   logApiRequest,
   logApiResponse,
 } from '../telemetry/loggers.js';
-import type { ContentGenerator } from './contentGenerator.js';
+import type {
+  ContentGenerator,
+  ContentGenerationMetadata,
+} from './contentGenerator.js';
 import { CodeAssistServer } from '../code_assist/server.js';
 import { toContents } from '../code_assist/converter.js';
 import { isStructuredError } from '../utils/quotaErrorDetection.js';
@@ -63,6 +66,18 @@ interface StructuredError {
  */
 function estimateConfigTokens(value: unknown): number {
   return Math.floor(JSON.stringify(value).length / 4);
+}
+
+function instructionTextParts(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (!value || typeof value !== 'object') return [];
+  if ('parts' in value && Array.isArray(value.parts))
+    return value.parts.flatMap(instructionTextParts);
+  if ('text' in value) {
+    const text = value.text;
+    if (typeof text === 'string') return [text];
+  }
+  return [];
 }
 
 /**
@@ -158,6 +173,18 @@ export class LoggingContentGenerator implements ContentGenerator {
     return this.wrapped;
   }
 
+  getRequestMetadata(
+    request?: GenerateContentParameters,
+  ): ContentGenerationMetadata {
+    return (
+      this.wrapped.getRequestMetadata?.(request) ?? {
+        provider: 'gemini',
+        model: request?.model,
+        thinkingLevel: request?.config?.thinkingConfig?.thinkingLevel,
+      }
+    );
+  }
+
   get userTier(): UserTierId | undefined {
     return this.wrapped.userTier;
   }
@@ -199,17 +226,8 @@ export class LoggingContentGenerator implements ContentGenerator {
   }
 
   private _extractSystemInstructionText(sysInstr: unknown): string {
-    if (typeof sysInstr === 'string') return sysInstr;
-    if (sysInstr && typeof sysInstr === 'object') {
-      if ('parts' in sysInstr && Array.isArray((sysInstr as { parts?: unknown[] }).parts)) {
-        return (sysInstr as { parts: Array<{ text?: string }> }).parts
-          .map((p) => p.text ?? '')
-          .join('\n');
-      }
-      if ('text' in sysInstr && typeof (sysInstr as { text?: string }).text === 'string') {
-        return (sysInstr as { text: string }).text;
-      }
-    }
+    const text = instructionTextParts(sysInstr);
+    if (text.length) return text.join('\n');
     return safeJsonStringify(sysInstr ?? '');
   }
 
@@ -236,6 +254,11 @@ export class LoggingContentGenerator implements ContentGenerator {
         kind,
         role,
         model: req.model,
+        provider: this.getRequestMetadata(req).provider,
+        thinkingLevel: this.getRequestMetadata(req).thinkingLevel,
+        endpoint: this.getRequestMetadata(req).endpoint,
+        wireReasoningEffort: this.getRequestMetadata(req).wireReasoningEffort,
+        persistentMode: this.getRequestMetadata(req).persistentMode,
         promptId: userPromptId,
         config: cleanConfig,
         contents: toContents(req.contents),
@@ -250,7 +273,7 @@ export class LoggingContentGenerator implements ContentGenerator {
         );
       }
       process.stderr.write(
-        `[ApiDump] -> call=${seqStr} role=${role} kind=${kind} model=${req.model} reqKB=${(Buffer.byteLength(serialized, 'utf8') / 1024).toFixed(1)} maxOut=${req.config?.maxOutputTokens ?? 'unset'} thinking=${safeJsonStringify(req.config?.thinkingConfig ?? null)}\n`,
+        `[ApiDump] -> call=${seqStr} role=${role} kind=${kind} model=${req.model} reqKB=${(Buffer.byteLength(serialized, 'utf8') / 1024).toFixed(1)} maxOut=${this.getRequestMetadata(req).provider === 'openai' ? 'provider-configured' : (req.config?.maxOutputTokens ?? 'unset')} thinking=${this.getRequestMetadata(req).thinkingLevel ?? 'UNSET'} wireReasoning=${this.getRequestMetadata(req).wireReasoningEffort ?? 'native'}\n`,
       );
     } catch {
       // Never fail API request due to dump error
@@ -274,8 +297,7 @@ export class LoggingContentGenerator implements ContentGenerator {
       const seqStr = String(callSeq).padStart(3, '0');
       const safeRole = String(role).replace(/[^a-zA-Z0-9_-]/g, '_');
       const prefix = path.join(dumpDir, `call-${seqStr}-${safeRole}-${kind}`);
-      const allParts =
-        candidates?.flatMap((c) => c.content?.parts ?? []) ?? [];
+      const allParts = candidates?.flatMap((c) => c.content?.parts ?? []) ?? [];
       let thought = '';
       let text = '';
       const functionCalls: Array<{ name: string; args: unknown }> = [];
@@ -292,9 +314,8 @@ export class LoggingContentGenerator implements ContentGenerator {
         }
       }
       const finishReason =
-        [...(candidates ?? [])]
-          .reverse()
-          .find((c) => c.finishReason)?.finishReason ?? null;
+        [...(candidates ?? [])].reverse().find((c) => c.finishReason)
+          ?.finishReason ?? null;
       const errObj = error
         ? {
             message: error instanceof Error ? error.message : String(error),
@@ -399,6 +420,18 @@ export class LoggingContentGenerator implements ContentGenerator {
     req: GenerateContentParameters,
     method: 'generateContent' | 'generateContentStream',
   ): ServerDetails {
+    const providerEndpoint = this.getRequestMetadata(req).endpoint;
+    if (providerEndpoint) {
+      const url = new URL(providerEndpoint);
+      return {
+        address: url.hostname,
+        port: url.port
+          ? Number(url.port)
+          : url.protocol === 'https:'
+            ? 443
+            : 80,
+      };
+    }
     // Case 1: Authenticated with a Google account (`gcloud auth login`).
     // Requests are routed through the internal CodeAssistServer.
     if (this.wrapped instanceof CodeAssistServer) {
@@ -412,6 +445,19 @@ export class LoggingContentGenerator implements ContentGenerator {
     }
 
     const genConfig = this.config.getContentGeneratorConfig();
+    const customBaseUrl =
+      genConfig?.baseUrl || process.env['GOOGLE_GEMINI_BASE_URL'];
+    if (customBaseUrl && !genConfig?.vertexai) {
+      const url = new URL(customBaseUrl);
+      return {
+        address: url.hostname,
+        port: url.port
+          ? Number(url.port)
+          : url.protocol === 'https:'
+            ? 443
+            : 80,
+      };
+    }
 
     // Case 2: Using an API key for Vertex AI.
     if (genConfig?.vertexai) {
@@ -498,23 +544,39 @@ export class LoggingContentGenerator implements ContentGenerator {
             0,
           );
         const finishReason =
-          [...(responseCandidates ?? [])]
-            .reverse()
-            .find((c) => c.finishReason)?.finishReason ?? null;
+          [...(responseCandidates ?? [])].reverse().find((c) => c.finishReason)
+            ?.finishReason ?? null;
         const promptTokens = usageMetadata?.promptTokenCount ?? 0;
         const candidatesTokens = usageMetadata?.candidatesTokenCount ?? 0;
         const thoughtsTokens = usageMetadata?.thoughtsTokenCount ?? 0;
         const cachedTokens = usageMetadata?.cachedContentTokenCount ?? 0;
         const totalTokens = usageMetadata?.totalTokenCount ?? 0;
         const actualThinkingLevel =
-          generationConfig?.thinkingConfig?.thinkingLevel ?? 'UNSET';
-        const activeStage = process.env['GEMINI_ACTIVE_PASS_ID']?.trim() || role;
+          this.getRequestMetadata({
+            model,
+            contents: requestContents,
+            config: generationConfig,
+          }).thinkingLevel ?? 'UNSET';
+        const activeStage =
+          process.env['GEMINI_ACTIVE_PASS_ID']?.trim() || role;
         const entry = {
           timestamp: new Date().toISOString(),
           role,
           stage: activeStage,
           model,
           thinkingLevel: actualThinkingLevel,
+          provider: this.getRequestMetadata({
+            model,
+            contents: requestContents,
+          }).provider,
+          wireReasoningEffort: this.getRequestMetadata({
+            model,
+            contents: requestContents,
+          }).wireReasoningEffort,
+          persistentMode: this.getRequestMetadata({
+            model,
+            contents: requestContents,
+          }).persistentMode,
           promptId: prompt_id,
           durationMs,
           finishReason,
@@ -623,6 +685,9 @@ export class LoggingContentGenerator implements ContentGenerator {
     userPromptId: string,
     role: LlmRole,
   ): Promise<GenerateContentResponse> {
+    const effectiveModel = this.getRequestMetadata(req).model;
+    if (effectiveModel && effectiveModel !== req.model)
+      req = { ...req, model: effectiveModel };
     return runInDevTraceSpan(
       {
         operation: GeminiCliOperation.LLMCall,
@@ -738,6 +803,9 @@ export class LoggingContentGenerator implements ContentGenerator {
     userPromptId: string,
     role: LlmRole,
   ): Promise<AsyncGenerator<GenerateContentResponse>> {
+    const effectiveModel = this.getRequestMetadata(req).model;
+    if (effectiveModel && effectiveModel !== req.model)
+      req = { ...req, model: effectiveModel };
     return runInDevTraceSpan(
       {
         operation: GeminiCliOperation.LLMCall,
@@ -849,32 +917,38 @@ export class LoggingContentGenerator implements ContentGenerator {
     let streamThoughtChars = 0;
     let streamTextChars = 0;
     let streamFnCalls = 0;
+    const defaultIdleTimeoutMs =
+      this.getRequestMetadata(req).thinkingLevel === 'persistent' ? 0 : 240_000;
     const idleTimeoutMsRaw = Number(
-      process.env['GEMINI_BODY_IDLE_TIMEOUT_MS'] ?? '240000',
+      process.env['GEMINI_BODY_IDLE_TIMEOUT_MS'] ?? defaultIdleTimeoutMs,
     );
     const chunkIdleTimeoutMs =
-      Number.isFinite(idleTimeoutMsRaw) && idleTimeoutMsRaw > 0
+      Number.isFinite(idleTimeoutMsRaw) && idleTimeoutMsRaw >= 0
         ? idleTimeoutMsRaw
-        : 240_000;
+        : defaultIdleTimeoutMs;
     const iterator = stream[Symbol.asyncIterator]();
     try {
       while (true) {
         let idleTimer: NodeJS.Timeout | undefined;
-        const nextResult = await Promise.race([
-          iterator.next(),
-          new Promise<never>((_, reject) => {
-            idleTimer = setTimeout(() => {
-              const idleErr = Object.assign(
-                new Error(
-                  `STREAM_IDLE_TIMEOUT: No SSE chunk received for ${Math.round(chunkIdleTimeoutMs / 1000)}s (half-open dead socket)`,
-                ),
-                { code: 'ETIMEDOUT' },
-              );
-              void iterator.return?.(undefined).catch(() => {});
-              reject(idleErr);
-            }, chunkIdleTimeoutMs);
-          }),
-        ]).finally(() => {
+        const nextResult = await (
+          chunkIdleTimeoutMs === 0
+            ? iterator.next()
+            : Promise.race([
+                iterator.next(),
+                new Promise<never>((_, reject) => {
+                  idleTimer = setTimeout(() => {
+                    const idleErr = Object.assign(
+                      new Error(
+                        `STREAM_IDLE_TIMEOUT: No SSE chunk received for ${Math.round(chunkIdleTimeoutMs / 1000)}s (half-open dead socket)`,
+                      ),
+                      { code: 'ETIMEDOUT' },
+                    );
+                    void iterator.return?.(undefined).catch(() => {});
+                    reject(idleErr);
+                  }, chunkIdleTimeoutMs);
+                }),
+              ])
+        ).finally(() => {
           if (idleTimer) clearTimeout(idleTimer);
         });
         if (nextResult.done) break;
@@ -882,9 +956,10 @@ export class LoggingContentGenerator implements ContentGenerator {
         responses.push(response);
         if (response.usageMetadata) {
           if (!lastUsageMetadata) {
-            lastUsageMetadata = { ...response.usageMetadata };
+            lastUsageMetadata = Object.assign({}, response.usageMetadata);
           } else {
-            const merged = { ...lastUsageMetadata } as Record<string, unknown>;
+            const merged: Record<string, unknown> = {};
+            Object.assign(merged, lastUsageMetadata);
             for (const [k, v] of Object.entries(response.usageMetadata)) {
               if (typeof v === 'number' ? v > 0 : v !== undefined) {
                 merged[k] = v;
@@ -900,7 +975,8 @@ export class LoggingContentGenerator implements ContentGenerator {
             if (p.functionCall) streamFnCalls++;
             else if (typeof p.text === 'string' && p.thought)
               streamThoughtChars += p.text.length;
-            else if (typeof p.text === 'string') streamTextChars += p.text.length;
+            else if (typeof p.text === 'string')
+              streamTextChars += p.text.length;
           }
           const now = Date.now();
           if (responses.length === 1 || now - lastProgressAt >= 15000) {

@@ -2,6 +2,12 @@
 
 > **来源依据**：100% 严格对照 `F:\SoftwareDevelop\对话内容.md` 中**用户本人发出的全部 75 条消息**（Turn #0 + #1~#74），**只记录用户的真实要求，不混入 AI 自说自话，不把“外部验收失败准则”错塞进 Agent 内部流程**。
 > **仓库分支**：`feat/autonomous-cleanroom-kv-agent`（fork 自官方 `gemini-cli`，保持 `main` 分支干净，严禁提交任何 API Key/密钥）。
+>
+> **2026 年 12 月 18 日新增要求**：同时保留 Gemini 与 GPT 支持。当前实测使用
+> `gpt-6.3-astra` 和用户指定的 `persistent` 模式。密钥保存在用户环境变量中。
+> 本机 Codex 的 Persistent 请求实际映射为 `reasoning.effort=disabled`，并附带
+> 持续执行指令及 Persistent 元数据。日志分别记录所选模式与线上字段，禁止静默切换。
+> 协议配置与已知边界见 [OpenAI provider](cli/openai-provider.md)。
 
 ---
 
@@ -14,7 +20,9 @@
 2. **零短调用、全输入、长输出、全流程 `HIGH`（Turns #0, #6, #7, #9, #27, #30, #46, #47, #56, #57）**
    - 严禁短调用（隐蔽后台短调用、挤牙膏式单文件小读取/小命令、断流后补读短调用）。
    - 追求 **50W+ 上下文级大输入 + 高质量长输出**。
-   - **所有调用必须强制传 `thinkingLevel: HIGH`**，严禁静默降级为 `Medium` 或漏传推理等级（网关显示 `-`）。
+   - **Gemini 调用必须强制传 `thinkingLevel: HIGH`**。GPT 调用统一使用用户指定的
+     `OPENAI_REASONING_EFFORT`，当前为 `persistent`。辅助调用、独立审计与验证阶段均保持
+     所选模式。线上协议映射独立记录，严禁静默降级或把 Gemini 枚举当作 GPT 实际推理配置。
 3. **解除所有保守上限 & 突破 600s 流式限制（Turns #0, #5, #22, #23, #24, #25, #26, #73）**
    - 释放 Gemini 4 百万输出上限（`maxOutputTokens = 1,048,576`），不设人工 64K 天花板（已在 `https://api.codekey.ai/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse` 实测单次流式跑满 `1,503s / 25 分钟`、`69,253 tokens` 自然 `STOP`，同步兼容捕获 `continuationToken`；注意该中转网关未开放 `/v1beta1` 与 `/v1beta/interactions`，因此统一走 `/v1beta` 流式 SSE + 无损锚点续写）。
    - 单次读文件上限 **≥ 20 万行**（现 `250,000` 行 / `100MB`）；Shell/工具输出上限 2MB–4MB；`MAX_TURNS = 1000`。
